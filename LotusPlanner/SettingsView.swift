@@ -32,6 +32,8 @@ struct SettingsSheet: View {
                 notificationsSection
                 calendarSection
                 capacitySection
+                farTasksSection
+                learningSection
                 resetSection
             }
             .formStyle(.grouped)
@@ -216,6 +218,45 @@ struct SettingsSheet: View {
         }
     }
 
+    private var farTasksSection: some View {
+        Section {
+            Toggle("إخفاء المهام البعيدة حتى يقترب موعدها", isOn: binding(\.hideFarTasks))
+            if store.settings.hideFarTasks {
+                Picker("تظهر في القائمة قبل موعدها بـ", selection: binding(\.farTaskLeadDays)) {
+                    Text("أسبوع").tag(7)
+                    Text("أسبوعين").tag(14)
+                    Text("شهر").tag(30)
+                }
+            }
+        } header: {
+            Text("المهام البعيدة")
+        } footer: {
+            Text("تبقى ظاهرة دائمًا في التقويم الشهري وتحت «لاحقًا» في القائمة، وتنبيهاتها تصل في وقتها. وتظهر في القائمة أبكر إن حان يوم البدء المقترح لها.")
+                .font(.caption)
+        }
+    }
+
+    /// «تعلّمت اليوم» منفصلة عن المهام: إيقافها يخفي زرها وتنبيهها، وما كُتب يبقى محفوظًا.
+    private var learningSection: some View {
+        Section {
+            Toggle("تفعيل «تعلّمت اليوم»", isOn: binding(\.learningEnabled))
+            if store.settings.learningEnabled {
+                HStack {
+                    Toggle("تنبيه مسائي", isOn: binding(\.learningReminderEnabled))
+                    Spacer()
+                    DatePicker("", selection: timeBinding(\.learningReminderMinutes), displayedComponents: .hourAndMinute)
+                        .labelsHidden()
+                        .disabled(!store.settings.learningReminderEnabled)
+                }
+            }
+        } header: {
+            Text("تعلّمت اليوم")
+        } footer: {
+            Text("تُفتح من زر الكتاب أعلى النافذة أو بـ ⌘L. عند الإيقاف يبقى كل ما كتبته محفوظًا ويعود عند التفعيل. والتنبيه لا يصل في يوم سجّلت فيه شيئًا.")
+                .font(.caption)
+        }
+    }
+
     private var resetSection: some View {
         Section {
             Button(role: .destructive) {
@@ -227,7 +268,7 @@ struct SettingsSheet: View {
                 Button("مسح والبدء من جديد", role: .destructive) { store.resetAllData() }
                 Button("إلغاء", role: .cancel) {}
             } message: {
-                Text("تُحذف كل المهام والخطوات والخطط والإنجازات نهائيًا، وتتوقف مزامنة «التذكيرات» (يمكن تفعيلها لاحقًا). السمة وبقية الإعدادات تبقى، ومواعيد «التقويم» لا تُمس.")
+                Text("تُحذف كل المهام والخطوات والخطط والإنجازات نهائيًا، وتتوقف مزامنة «التذكيرات» (يمكن تفعيلها لاحقًا). السمة وبقية الإعدادات و«تعلّمت اليوم» تبقى، ومواعيد «التقويم» لا تُمس. وتُحفظ نسخة احتياطية قبل المسح.")
             }
         } footer: {
             Text("لا يمكن التراجع عن هذه الخطوة.")

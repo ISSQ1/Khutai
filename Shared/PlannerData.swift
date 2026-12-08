@@ -295,6 +295,17 @@ struct PlannerSettings: Codable, Equatable {
     /// تشغيل صوت مع تنبيهات خُطاي.
     var notificationSound = true
 
+    /// «تعلّمت اليوم»: ميزة منفصلة عن المهام، لها تشغيلها وتنبيهها الخاص.
+    var learningEnabled = true
+    var learningReminderEnabled = true
+    /// وقت تنبيه «تعلّمت اليوم» بالدقائق من منتصف الليل (٩ مساءً افتراضيًا).
+    var learningReminderMinutes = 21 * 60
+
+    /// المهام البعيدة لا تظهر في القائمة حتى يقترب موعدها، وتبقى ظاهرة في التقويم الشهري.
+    var hideFarTasks = true
+    /// كم يومًا قبل الموعد تظهر المهمة البعيدة في القائمة.
+    var farTaskLeadDays = 7
+
     init() {}
 
     func model(for provider: AIProvider) -> String {
@@ -329,6 +340,11 @@ struct PlannerSettings: Codable, Equatable {
         ignoredReminderIDs = (try? container.decodeIfPresent([String].self, forKey: .ignoredReminderIDs)) ?? defaults.ignoredReminderIDs
         remindersOnIPhone = (try? container.decodeIfPresent(Bool.self, forKey: .remindersOnIPhone)) ?? defaults.remindersOnIPhone
         notificationSound = (try? container.decodeIfPresent(Bool.self, forKey: .notificationSound)) ?? defaults.notificationSound
+        learningEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningEnabled)) ?? defaults.learningEnabled
+        learningReminderEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningReminderEnabled)) ?? defaults.learningReminderEnabled
+        learningReminderMinutes = (try? container.decodeIfPresent(Int.self, forKey: .learningReminderMinutes)) ?? defaults.learningReminderMinutes
+        hideFarTasks = (try? container.decodeIfPresent(Bool.self, forKey: .hideFarTasks)) ?? defaults.hideFarTasks
+        farTaskLeadDays = (try? container.decodeIfPresent(Int.self, forKey: .farTaskLeadDays)) ?? defaults.farTaskLeadDays
     }
 }
 
@@ -337,6 +353,8 @@ struct WidgetSnapshot: Codable {
     var nextAppointmentTitle: String?
     var nextAppointmentStart: Date?
     var focusTaskTitle: String?
+    /// المهام البعيدة المخفية من القائمة: معرّف المهمة ← أول يوم تظهر فيه (yyyy-MM-dd).
+    var taskVisibleFrom: [String: String]?
 }
 
 /// ما طلبته المستخدمة صراحةً في التفاصيل بشأن تخطيط المهمة.
@@ -500,6 +518,24 @@ struct PlannedTask: Codable, Identifiable, Hashable {
     var id: String { "\(taskID)-\(scheduledDate)-\(title)" }
 }
 
+/// شيء تعلّمته المستخدمة في يوم ما. ميزة منفصلة عن المهام، ولا يُحذف إلا بطلبها.
+struct LearningEntry: Codable, Identifiable, Hashable {
+    let id: UUID
+    var text: String
+    /// اليوم بصيغة yyyy-MM-dd.
+    var dayKey: String
+    let createdAt: Date
+    var updatedAt: Date?
+
+    init(id: UUID = UUID(), text: String, dayKey: String, createdAt: Date = .now) {
+        self.id = id
+        self.text = text
+        self.dayKey = dayKey
+        self.createdAt = createdAt
+        self.updatedAt = nil
+    }
+}
+
 struct PlannerAchievement: Codable, Identifiable, Hashable {
     let taskID: String
     let title: String
@@ -564,6 +600,10 @@ enum PlannerStorage {
     private static let widgetTaskPageURL = storageDirectoryURL.appendingPathComponent("widget-task-page.json")
     private static let settingsURL = storageDirectoryURL.appendingPathComponent("settings.json")
     private static let widgetSnapshotURL = storageDirectoryURL.appendingPathComponent("widget-snapshot.json")
+    private static let learningsURL = storageDirectoryURL.appendingPathComponent("learnings.json")
+    /// مجلد النسخ الاحتياطية بجوار مجلد البيانات لا داخله، فلا يمسّه «البدء من جديد».
+    static let backupsDirectoryURL = accountHomeURL
+        .appendingPathComponent("Library/Application Support/KhutayPlanner-Backups", isDirectory: true)
 
     static let wisdoms: [(text: String, source: String)] = [
         ("لَيَغْلِبَنَّ لُطْفُهُ خَوْفِي", "تذكير للقلب"),
@@ -678,6 +718,61 @@ enum PlannerStorage {
         write(settings, to: settingsURL)
     }
 
+    // MARK: - تعلّمت اليوم
+
+    static func loadLearnings() -> [LearningEntry] {
+        if let entries: [LearningEntry] = read(from: learningsURL) {
+            return entries
+        }
+        // الملف موجود لكن تعذرت قراءته: نحفظ نسخة منه قبل أي كتابة جديدة حتى لا يضيع.
+        if FileManager.default.fileExists(atPath: learningsURL.path) {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backupURL = storageDirectoryURL.appendingPathComponent("learnings.unreadable-\(stamp).json")
+            try? FileManager.default.copyItem(at: learningsURL, to: backupURL)
+            logger.error("تعذرت قراءة ملف «تعلّمت اليوم»؛ حُفظت نسخة منه باسم \(backupURL.lastPathComponent, privacy: .public)")
+        }
+        return []
+    }
+
+    @discardableResult
+    static func saveLearnings(_ entries: [LearningEntry]) -> Bool {
+        write(entries, to: learningsURL)
+    }
+
+    // MARK: - النسخ الاحتياطية
+
+    /// نسخة كاملة من مجلد البيانات داخل مجلد النسخ الاحتياطية. لا تحذف شيئًا أبدًا.
+    @discardableResult
+    static func backupAllData(label: String) -> Bool {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: storageDirectoryURL.path) else { return true }
+        do {
+            try fileManager.createDirectory(at: backupsDirectoryURL, withIntermediateDirectories: true)
+            let stamp = "\(dateKey(for: .now))-\(Int(Date().timeIntervalSince1970))"
+            let destination = backupsDirectoryURL.appendingPathComponent("\(label)-\(stamp)", isDirectory: true)
+            try fileManager.copyItem(at: storageDirectoryURL, to: destination)
+            return true
+        } catch {
+            logger.error("تعذر إنشاء نسخة احتياطية: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    /// عند أول تشغيل لإصدار جديد: نسخة كاملة من البيانات قبل أن يكتب فيها الإصدار الجديد أي شيء.
+    static func backupDataIfAppVersionChanged() {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "0"
+        let build = info?["CFBundleVersion"] as? String ?? "0"
+        let tag = "\(version)-\(build)"
+        let marker = backupsDirectoryURL.appendingPathComponent("last-version.txt")
+        let lastTag = (try? String(contentsOf: marker, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lastTag != tag else { return }
+        // لا نسجل الإصدار إلا إن نجحت النسخة، فتُعاد المحاولة في التشغيل التالي.
+        guard backupAllData(label: "before-\(tag)") else { return }
+        try? tag.write(to: marker, atomically: true, encoding: .utf8)
+    }
+
     static func loadWidgetSnapshot() -> WidgetSnapshot {
         read(from: widgetSnapshotURL) ?? WidgetSnapshot()
     }
@@ -689,13 +784,19 @@ enum PlannerStorage {
     /// البدء من جديد: يمسح المهام والخطوات والخطط والإنجازات والنسخ القديمة منها،
     /// ويُبقي السمة والإعدادات. لا يحدث إلا بطلب صريح من الإعدادات.
     static func resetAllTaskData() {
+        // احتياط: نسخة كاملة قبل المسح، تبقى في مجلد النسخ الاحتياطية.
+        backupAllData(label: "before-reset")
         let fileManager = FileManager.default
         for key in [tasksKey, dailyPlanKey, completedStepsKey] {
             legacyDefaults.removeObject(forKey: key)
         }
         // ملف مهام فارغ (بدل حذفه) حتى لا يُعاد تحميل أي نسخة قديمة.
         write([PlannerTask](), to: tasksURL)
-        let keep: Set<String> = [tasksURL.lastPathComponent, themeURL.lastPathComponent, settingsURL.lastPathComponent]
+        // «تعلّمت اليوم» منفصلة عن المهام، فلا يمسحها «البدء من جديد».
+        let keep: Set<String> = [
+            tasksURL.lastPathComponent, themeURL.lastPathComponent,
+            settingsURL.lastPathComponent, learningsURL.lastPathComponent
+        ]
         let files = (try? fileManager.contentsOfDirectory(at: storageDirectoryURL, includingPropertiesForKeys: nil)) ?? []
         for file in files where !keep.contains(file.lastPathComponent) {
             try? fileManager.removeItem(at: file)

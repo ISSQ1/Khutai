@@ -71,6 +71,14 @@ if [[ "${1:-}" == "--install" ]]; then
   echo "── التركيب ──"
   osascript -e 'quit app "خُطاي"' >/dev/null 2>&1 || true
   sleep 1
+  # نسخة احتياطية من بياناتك قبل تركيب النسخة الجديدة (لا يُحذف منها شيء).
+  DATA_DIR="$HOME/Library/Application Support/KhutayPlanner"
+  if [ -d "$DATA_DIR" ]; then
+    BACKUP_DIR="$HOME/Library/Application Support/KhutayPlanner-Backups/before-install-$(date +%Y-%m-%d-%H%M%S)"
+    mkdir -p "$(dirname "$BACKUP_DIR")"
+    cp -R "$DATA_DIR" "$BACKUP_DIR"
+    echo "   نسخة احتياطية من بياناتك: $BACKUP_DIR"
+  fi
   rm -rf "$INSTALLED"
   cp -R "$APP" "$INSTALLED"
   # إعادة التسجيل وتحديث خدمة الودجتات، وإلا ظل macOS يشغّل النسخة القديمة.

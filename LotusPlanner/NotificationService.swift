@@ -9,6 +9,8 @@ struct PlannedNotification {
     let body: String
     let fireDate: Date
     let isMorningSummary: Bool
+    /// تنبيه «تعلّمت اليوم»: الضغط عليه يفتح صفحتها.
+    var opensLearning = false
 }
 
 /// الإشعارات المحلية: ملخص الصباح، المواعيد، بدء المهام، والمواعيد النهائية.
@@ -16,9 +18,12 @@ struct PlannedNotification {
 final class NotificationService: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationService()
     nonisolated static let morningCategory = "KHUTAI_MORNING"
+    nonisolated static let learningCategory = "KHUTAI_LEARNING"
 
     /// يصبح true عند الضغط على إشعار ملخص الصباح، فتفتح مراجعة الصباح.
     @Published var isMorningCheckInRequested = false
+    /// يصبح true عند الضغط على تنبيه «تعلّمت اليوم»، فتفتح صفحتها.
+    @Published var isLearningRequested = false
     @Published private(set) var isAuthorized = false
     /// معرّفات ما جدولناه آخر مرة، فنستبدلها وحدها (ولا نمس إشعار التجربة).
     private var scheduledIDs: Set<String> = []
@@ -63,6 +68,8 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
             content.sound = playsSound ? .default : nil
             if item.isMorningSummary {
                 content.categoryIdentifier = Self.morningCategory
+            } else if item.opensLearning {
+                content.categoryIdentifier = Self.learningCategory
             }
             let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: item.fireDate)
             let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
@@ -103,11 +110,15 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let isMorning = response.notification.request.content.categoryIdentifier == NotificationService.morningCategory
+        let category = response.notification.request.content.categoryIdentifier
+        let isMorning = category == NotificationService.morningCategory
+        let isLearning = category == NotificationService.learningCategory
         Task { @MainActor in
             NSApp.activate()
             if isMorning {
                 NotificationService.shared.isMorningCheckInRequested = true
+            } else if isLearning {
+                NotificationService.shared.isLearningRequested = true
             }
         }
         completionHandler()

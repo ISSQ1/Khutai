@@ -64,8 +64,16 @@ struct LotusProvider: TimelineProvider {
         // `isVisible` التي تُبقي المهمة المنجزة ظاهرة ٢٤ ساعة، فكان العدّاد
         // يحسبها ضمن المتبقّي ولا ينقص أبدًا. التطبيق يستبعدها عبر `pendingTasks`،
         // وهذا يوحّد سلوك الاثنين.
+        let snapshot = PlannerStorage.loadWidgetSnapshot()
+        // المهام البعيدة لا تظهر حتى يحين يومها، كما في التطبيق.
+        let todayKey = PlannerStorage.dateKey(for: date)
+        let visibleFrom = snapshot.taskVisibleFrom ?? [:]
         let upcoming = PlannerStorage.loadTasks()
             .filter { !$0.isDone && $0.isVisible(at: date) }
+            .filter { task in
+                guard let key = visibleFrom[task.id.uuidString] else { return true }
+                return todayKey >= key
+            }
             .sorted { $0.deadline < $1.deadline }
 
         return LotusEntry(
@@ -74,7 +82,7 @@ struct LotusProvider: TimelineProvider {
             widgetTaskPage: PlannerStorage.loadWidgetTaskPage(),
             wisdom: PlannerStorage.wisdom(for: date),
             theme: PlannerStorage.loadTheme(),
-            snapshot: PlannerStorage.loadWidgetSnapshot()
+            snapshot: snapshot
         )
     }
 }

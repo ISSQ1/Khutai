@@ -48,6 +48,29 @@ struct PlannerAssistant {
         }.value
     }
 
+    /// «اطلب»: يفهم طلبًا بجملة عادية ويعيد نوعه وموعده. لا يحسب المدد النسبية
+    /// (بعد ٦ أشهر) بل يعيدها كما قيلت، ويحسبها التطبيق بدقة.
+    func understandRequest(_ text: String, date: Date) async throws -> AIRequest {
+        guard let executableURL = Self.executableURL(for: provider) else {
+            throw PlannerAssistantError.unavailable(provider)
+        }
+        let prompt = requestPrompt(text, date: date)
+        let selectedProvider = provider
+        let selectedModel = model
+        let data = try await Task.detached(priority: .userInitiated) {
+            switch selectedProvider {
+            case .codex:
+                try runCodexRaw(executableURL: executableURL, model: selectedModel, prompt: prompt, schema: .request)
+            case .claude:
+                try runClaudeRaw(executableURL: executableURL, model: selectedModel, prompt: prompt, schema: .request)
+            }
+        }.value
+        guard let request = try? JSONDecoder().decode(AIRequest.self, from: data) else {
+            throw PlannerAssistantError.invalidResponse(provider)
+        }
+        return request
+    }
+
     static func executableURL(for provider: AIProvider) -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var candidates: [String]
@@ -90,14 +113,29 @@ private struct AssistantRunFiles {
     let error: URL
 }
 
-private func prepareWorkspace() throws -> AssistantRunFiles {
+/// مخطط النتيجة المطلوب من النموذج.
+private enum AssistantSchema: Sendable {
+    /// فهم تفاصيل المهام واقتراح الخطوات.
+    case plan
+    /// «اطلب»: فهم طلب واحد بجملة عادية.
+    case request
+
+    var object: [String: Any] {
+        switch self {
+        case .plan: makePlanSchema()
+        case .request: makeRequestSchema()
+        }
+    }
+}
+
+private func prepareWorkspace(schema: AssistantSchema = .plan) throws -> AssistantRunFiles {
     let workspace = FileManager.default.temporaryDirectory
         .appendingPathComponent("lotus-planner-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
     let schemaURL = workspace.appendingPathComponent("plan-schema.json")
     let outputURL = workspace.appendingPathComponent("plan-output.json")
     let errorURL = workspace.appendingPathComponent("assistant-error.txt")
-    try JSONSerialization.data(withJSONObject: makePlanSchema()).write(to: schemaURL)
+    try JSONSerialization.data(withJSONObject: schema.object).write(to: schemaURL)
     _ = FileManager.default.createFile(atPath: outputURL.path, contents: nil)
     _ = FileManager.default.createFile(atPath: errorURL.path, contents: nil)
     return AssistantRunFiles(workspace: workspace, schema: schemaURL, output: outputURL, error: errorURL)
@@ -151,7 +189,12 @@ private func runProcess(
 }
 
 private func runCodex(executableURL: URL, model: String, prompt: String, date: Date) throws -> PlannerAIResult {
-    let files = try prepareWorkspace()
+    let data = try runCodexRaw(executableURL: executableURL, model: model, prompt: prompt, schema: .plan)
+    return try decodePlan(data, generatedAt: date, provider: .codex)
+}
+
+private func runCodexRaw(executableURL: URL, model: String, prompt: String, schema: AssistantSchema) throws -> Data {
+    let files = try prepareWorkspace(schema: schema)
     defer { try? FileManager.default.removeItem(at: files.workspace) }
     let arguments = [
         "exec",
@@ -181,13 +224,18 @@ private func runCodex(executableURL: URL, model: String, prompt: String, date: D
     guard let data = try? Data(contentsOf: files.output), !data.isEmpty else {
         throw PlannerAssistantError.invalidResponse(.codex)
     }
-    return try decodePlan(data, generatedAt: date, provider: .codex)
+    return data
 }
 
 private func runClaude(executableURL: URL, model: String, prompt: String, date: Date) throws -> PlannerAIResult {
-    let files = try prepareWorkspace()
+    let data = try runClaudeRaw(executableURL: executableURL, model: model, prompt: prompt, schema: .plan)
+    return try decodePlan(data, generatedAt: date, provider: .claude)
+}
+
+private func runClaudeRaw(executableURL: URL, model: String, prompt: String, schema: AssistantSchema) throws -> Data {
+    let files = try prepareWorkspace(schema: schema)
     defer { try? FileManager.default.removeItem(at: files.workspace) }
-    let schemaData = try JSONSerialization.data(withJSONObject: makePlanSchema())
+    let schemaData = try JSONSerialization.data(withJSONObject: schema.object)
     let schemaText = String(decoding: schemaData, as: UTF8.self)
     let arguments = [
         "-p",
@@ -222,14 +270,14 @@ private func runClaude(executableURL: URL, model: String, prompt: String, date: 
     if let structured = envelope?["structured_output"],
        JSONSerialization.isValidJSONObject(structured),
        let structuredData = try? JSONSerialization.data(withJSONObject: structured) {
-        return try decodePlan(structuredData, generatedAt: date, provider: .claude)
+        return structuredData
     }
     // احتياط: بعض الإصدارات تعيد JSON داخل النص.
     let cleaned = resultText
         .replacingOccurrences(of: "```json", with: "")
         .replacingOccurrences(of: "```", with: "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    return try decodePlan(Data(cleaned.utf8), generatedAt: date, provider: .claude)
+    return Data(cleaned.utf8)
 }
 
 private func decodePlan(_ data: Data, generatedAt: Date, provider: AIProvider) throws -> PlannerAIResult {
@@ -311,6 +359,27 @@ struct AIReminder: Decodable {
     let dateTime: String?
 }
 
+/// ما فهمه النموذج من طلب «اطلب».
+struct AIRequest: Decodable {
+    /// task أو reminder أو appointment أو unclear.
+    let kind: String
+    let title: String
+    let notes: String
+    /// work أو personal.
+    let category: String
+    let priority: String?
+    /// relative (بعد مدة) أو date (يوم محدد) أو none.
+    let whenType: String
+    let amount: Int?
+    /// minute أو hour أو day أو week أو month أو year.
+    let unit: String?
+    let date: String?
+    let time: String?
+    let durationMinutes: Int?
+    let reminders: [AIReminder]
+    let question: String?
+}
+
 private struct PlanPayload: Decodable {
     let date: String
     let overview: String
@@ -381,7 +450,73 @@ private func planningPrompt(tasks: [PlannerTask], mode: PlannerAIMode, date: Dat
     """
 }
 
+private func requestPrompt(_ text: String, date: Date) -> String {
+    let todayKey = PlannerStorage.dateKey(for: date)
+    let weekday = PlannerCalendar.text(for: date, format: "EEEE")
+    let timeFormatter = DateFormatter()
+    timeFormatter.locale = Locale(identifier: "en_US_POSIX")
+    timeFormatter.timeZone = .current
+    timeFormatter.dateFormat = "HH:mm"
+    let nowTime = timeFormatter.string(from: date)
+    return """
+    أنت مساعد في تطبيق «خُطاي» يحوّل طلبًا مكتوبًا بجملة عادية إلى عنصر واحد منظم. لا تستخدم أي أدوات ولا تقرأ أي ملفات؛ أعد النتيجة المنظمة فقط. لا تستخدم الشرطة الطويلة (—) في أي نص. استخدم صيغة محايدة لا تكشف جنس صاحب الطلب.
+    اليوم \(weekday) \(todayKey) بالتقويم الميلادي، والساعة الآن \(nowTime).
+
+    حدّد ما يلي:
+    - kind: "reminder" إن كان المطلوب تنبيهًا بشيء في وقت ما (مثل: ذكّرني أحجز موعدًا). "appointment" إن كان موعدًا محددًا بيوم وساعة يُحضر في وقته (مثل: عندي اجتماع الخميس الساعة ١٠). "task" إن كان عملًا مطلوب إنجازه قبل موعد. وإن لم يُفهم الطلب أبدًا فاجعلها "unclear".
+    - title: عنوان قصير واضح، دون كلمة «ذكّرني» ودون التاريخ. مثل «حجز موعد مراجعة الأسنان».
+    - notes: تفاصيل إضافية ذُكرت في الطلب فقط، وإلا "".
+    - category: "personal" للشؤون الشخصية والصحة والبيت والعائلة، و"work" للعمل والدوام.
+    - priority: "high" أو "normal" أو "low" فقط إن ذُكرت الأهمية، وإلا null.
+    - الموعد: إن قيل بعد مدة من الآن (بعد ٦ أشهر، بعد أسبوعين، بعد ساعتين) فاجعل whenType "relative"، وamount العدد، وunit إحدى minute أو hour أو day أو week أو month أو year، ولا تحسب التاريخ بنفسك واجعل date قيمته null. وإن ذُكر يوم أو تاريخ محدد (اليوم، غدًا، الخميس القادم، ١٥ مارس) فاجعل whenType "date" وdate بصيغة yyyy-MM-dd محسوبًا من تاريخ اليوم أعلاه، وamount وunit قيمتهما null. وإن لم يُذكر موعد فاجعل whenType "none".
+    - time: الساعة بصيغة HH:mm (٢٤ ساعة) فقط إن ذُكرت ساعة، وإلا null. «الساعة ٤ العصر» = 16:00.
+    - durationMinutes: مدة الموعد إن ذُكرت، وإلا null.
+    - reminders: تنبيهات إضافية طُلبت صراحةً قبل الموعد فقط (مثل: وذكّرني قبلها بيوم). label وصف عربي قصير، وminutesBeforeDeadline (يوم = 1440) أو dateTime بصيغة yyyy-MM-dd HH:mm، والآخر null. التنبيه الأساسي في طلب «ذكّرني» لا يوضع هنا، فالتطبيق يضيفه بنفسه. وإن لم يُطلب تنبيه إضافي فاجعلها فارغة.
+    - question: سؤال قصير يوضح المطلوب فقط إن كانت kind هي "unclear"، وإلا null.
+
+    الطلب:
+    \(text)
+    """
+}
+
 // MARK: - مخطط النتيجة
+
+private func makeRequestSchema() -> [String: Any] {
+    let nullableString: [String: Any] = ["type": ["string", "null"]]
+    let reminderItem: [String: Any] = [
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "minutesBeforeDeadline", "dateTime"],
+        "properties": [
+            "label": ["type": "string"],
+            "minutesBeforeDeadline": ["type": ["integer", "null"], "minimum": 0, "maximum": 525600],
+            "dateTime": nullableString
+        ]
+    ]
+    return [
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "kind", "title", "notes", "category", "priority", "whenType",
+            "amount", "unit", "date", "time", "durationMinutes", "reminders", "question"
+        ],
+        "properties": [
+            "kind": ["type": "string", "enum": ["task", "reminder", "appointment", "unclear"]],
+            "title": ["type": "string"],
+            "notes": ["type": "string"],
+            "category": ["type": "string", "enum": ["work", "personal"]],
+            "priority": nullableString,
+            "whenType": ["type": "string", "enum": ["relative", "date", "none"]],
+            "amount": ["type": ["integer", "null"], "minimum": 0, "maximum": 1000],
+            "unit": nullableString,
+            "date": nullableString,
+            "time": nullableString,
+            "durationMinutes": ["type": ["integer", "null"], "minimum": 1, "maximum": 1440],
+            "reminders": ["type": "array", "items": reminderItem],
+            "question": nullableString
+        ]
+    ]
+}
 
 private func makePlanSchema() -> [String: Any] {
     let nullableString: [String: Any] = ["type": ["string", "null"]]

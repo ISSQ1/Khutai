@@ -34,6 +34,14 @@ Two color themes, switchable from the button at the top of the window. Your choi
 - Notifications with sound for a morning summary, upcoming appointments, start days and reminders. Tapping the morning summary opens a short morning review.
 - A bell button beside every task and every step lets you add, review or remove its reminders: "before the due time" (minutes, hours or days) or at an exact date and time. A test button in Settings shows how a notification arrives.
 
+**Ask in a sentence.** Write something like "in 6 months remind me to book a dental check-up" and Khutai works out whether it is a task, a reminder or a calendar appointment, and when. Relative dates are calculated by the app itself, not guessed. Nothing is added until you confirm it on a short review card.
+
+**Far-off tasks stay out of the way.** Tasks due far in the future are kept under "Later" until they get close (a week, two weeks or a month before, your choice), while staying visible in the monthly calendar. Their reminders still arrive on time.
+
+**«تعلّمت اليوم», a daily learning log.** A separate page, opened from the book button or ⌘L, to write one thing you learned each day, browsable month by month and kept permanently. It has its own on/off switch and an optional evening reminder (9 PM by default) that skips days you already wrote something.
+
+**Your data is backed up automatically.** The first time a new version runs, it copies your data folder to `~/Library/Application Support/KhutayPlanner-Backups/` before touching anything. `./build.sh --install` and «البدء من جديد» do the same.
+
 **Two separate tracks.** "Work" and "Personal", and a task can move between them at any time.
 
 **Monthly calendar and permanent history.** Deadlines and appointments marked on a compact calendar, with the main tasks you completed listed underneath. Browse any month or year; nothing is deleted automatically.

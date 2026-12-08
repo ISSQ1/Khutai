@@ -9,6 +9,8 @@ struct LotusPlannerApp: App {
     init() {
         // إن أغلقت أداة المساعد اتصالها مبكرًا لا ينهار التطبيق عند الكتابة إليها.
         signal(SIGPIPE, SIG_IGN)
+        // أول تشغيل لإصدار جديد: نسخة احتياطية كاملة من البيانات قبل أي قراءة أو كتابة.
+        PlannerStorage.backupDataIfAppVersionChanged()
         let calendarService = CalendarService()
         _calendarService = StateObject(wrappedValue: calendarService)
         _store = StateObject(wrappedValue: PlannerStore(calendarService: calendarService))

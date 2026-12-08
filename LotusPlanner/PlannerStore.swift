@@ -23,6 +23,8 @@ final class PlannerStore: ObservableObject {
     @Published private(set) var tasks: [PlannerTask] = []
     @Published private(set) var dailyPlan: DailyPlan?
     @Published private(set) var storedAchievements: [PlannerAchievement] = []
+    /// «تعلّمت اليوم»: محفوظة في ملف خاص بها، ولا تُحذف إلا بطلب صريح.
+    @Published private(set) var learnings: [LearningEntry] = []
     @Published private(set) var isPlanning = false
     @Published private(set) var connectionMessage: String?
     @Published private(set) var theme: PlannerTheme = .lotus
@@ -55,6 +57,7 @@ final class PlannerStore: ObservableObject {
         tasks = PlannerStorage.loadTasks()
         dailyPlan = PlannerStorage.loadDailyPlan()
         storedAchievements = PlannerStorage.loadAchievements()
+        learnings = PlannerStorage.loadLearnings()
         migrateLegacyPlanIntoSubtasks()
         markExistingBreakdownsAsInterpreted()
         restoreMissingCompletionDates()
@@ -170,10 +173,50 @@ final class PlannerStore: ObservableObject {
 
     /// المهام الظاهرة في القائمة النشطة. المنجزة تختفي من هنا بعد يوم،
     /// لكنها تبقى محفوظة في السجل ولا تُحذف تلقائيًا أبدًا.
+    /// والمهام البعيدة لا تظهر هنا حتى يقترب موعدها (وتبقى في التقويم الشهري).
     func visibleTasks(at date: Date) -> [PlannerTask] {
         tasks
-            .filter { $0.isVisible(at: date) }
+            .filter { $0.isVisible(at: date) && !isHiddenUntilLater($0, at: date) }
             .sorted { $0.deadline < $1.deadline }
+    }
+
+    /// المهام البعيدة المخفية مؤقتًا من القائمة، الأقرب أولًا.
+    func laterTasks(at date: Date) -> [PlannerTask] {
+        tasks
+            .filter { isHiddenUntilLater($0, at: date) }
+            .sorted { $0.deadline < $1.deadline }
+    }
+
+    func isHiddenUntilLater(_ task: PlannerTask, at date: Date) -> Bool {
+        guard let key = listVisibilityDateKey(for: task) else { return false }
+        return PlannerStorage.dateKey(for: date) < key
+    }
+
+    /// أول يوم تظهر فيه المهمة في القائمة: قبل موعدها بالمدة المختارة في الإعدادات،
+    /// أو يوم البدء المقترح، أو يوم أقرب خطوة أو تنبيه لها، أيها أبكر.
+    /// nil = تظهر دائمًا (الإخفاء مطفأ، أو المهمة منجزة).
+    func listVisibilityDateKey(for task: PlannerTask) -> String? {
+        guard settings.hideFarTasks, !task.isDone,
+              let leadStart = listAppearanceDay(forDeadline: task.deadline, relativeTo: nil) else { return nil }
+        var keys = [PlannerStorage.dateKey(for: leadStart)]
+        if let start = scheduleInfo[task.id]?.startDateKey { keys.append(start) }
+        keys += task.subtasks.filter { !$0.isDone }.compactMap(\.scheduledDate)
+        keys += task.reminders.compactMap { fireDate(for: $0, of: task) }.map { PlannerStorage.dateKey(for: $0) }
+        return keys.min()
+    }
+
+    /// يوم ظهور مهمة بهذا الموعد في القائمة بحسب الإعدادات.
+    /// مع `relativeTo`: يعيد nil إن كانت ستظهر من ذلك اليوم أصلًا (للمعاينة قبل الإضافة).
+    func listAppearanceDay(forDeadline deadline: Date, relativeTo now: Date?) -> Date? {
+        guard settings.hideFarTasks else { return nil }
+        let calendar = PlannerCalendar.current
+        guard let day = calendar.date(
+            byAdding: .day,
+            value: -max(1, settings.farTaskLeadDays),
+            to: calendar.startOfDay(for: deadline)
+        ) else { return nil }
+        if let now, day <= calendar.startOfDay(for: now) { return nil }
+        return day
     }
 
     func task(withID id: UUID) -> PlannerTask? {
@@ -604,12 +647,18 @@ final class PlannerStore: ObservableObject {
             .flatMap { $0 }
             .filter { !$0.isAllDay && $0.start > now }
             .min { $0.start < $1.start }
-        let focus = focusItems.first?.task ?? pendingTasks.first
+        let focus = focusItems.first?.task ?? pendingTasks.first(where: { !isHiddenUntilLater($0, at: now) })
+        // الودجت يقارن هذه الأيام بتاريخه هو، فتظهر المهمة في يومها حتى لو لم يُفتح التطبيق.
+        var visibleFrom: [String: String] = [:]
+        for task in pendingTasks {
+            if let key = listVisibilityDateKey(for: task) { visibleFrom[task.id.uuidString] = key }
+        }
         PlannerStorage.saveWidgetSnapshot(
             WidgetSnapshot(
                 nextAppointmentTitle: nextAppointment?.title,
                 nextAppointmentStart: nextAppointment?.start,
-                focusTaskTitle: focus?.title
+                focusTaskTitle: focus?.title,
+                taskVisibleFrom: visibleFrom
             )
         )
     }
@@ -618,8 +667,14 @@ final class PlannerStore: ObservableObject {
 
     private func rescheduleNotifications() {
         let service = NotificationService.shared
+        // تنبيه «تعلّمت اليوم» منفصل: له تشغيله الخاص ولا يتبع مفتاح إشعارات المهام.
+        let learningItems = learningNotifications()
         guard settings.notificationsEnabled else {
-            service.removeAll()
+            if learningItems.isEmpty {
+                service.removeAll()
+            } else {
+                service.replaceAll(with: learningItems, playsSound: settings.notificationSound)
+            }
             return
         }
         let calendar = PlannerCalendar.current
@@ -729,8 +784,31 @@ final class PlannerStore: ObservableObject {
                 }
             }
         }
+        items += learningItems
         service.replaceAll(with: items, playsSound: settings.notificationSound)
         hasScheduledNotifications = true
+    }
+
+    /// تنبيه «تعلّمت اليوم» مساءً للأيام السبعة القادمة. يُتخطّى اليوم إن سُجّل فيه شيء.
+    private func learningNotifications() -> [PlannedNotification] {
+        guard settings.learningEnabled, settings.learningReminderEnabled else { return [] }
+        let calendar = PlannerCalendar.current
+        let today = calendar.startOfDay(for: .now)
+        let todayKey = PlannerStorage.dateKey(for: today)
+        let wroteToday = learnings.contains { $0.dayKey == todayKey }
+        return (0..<7).compactMap { offset -> PlannedNotification? in
+            if offset == 0 && wroteToday { return nil }
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today),
+                  let fire = calendar.date(byAdding: .minute, value: settings.learningReminderMinutes, to: day) else { return nil }
+            return PlannedNotification(
+                id: "learning-\(PlannerStorage.dateKey(for: day))",
+                title: "📖 تعلّمت اليوم",
+                body: "ما الشيء الذي تعلّمته اليوم؟ سطر واحد يكفي.",
+                fireDate: fire,
+                isMorningSummary: false,
+                opensLearning: true
+            )
+        }
     }
 
     /// وقت تنبيه تذكير مطلوب في التفاصيل: وقت محدد، أو قبل الموعد النهائي
@@ -982,6 +1060,221 @@ final class PlannerStore: ObservableObject {
         tasks.removeAll { duplicateIDs.contains($0.id) }
         for id in duplicateIDs { removeAchievement(taskID: id.uuidString) }
         return true
+    }
+
+    // MARK: - تعلّمت اليوم
+
+    func addLearning(_ text: String, on date: Date = .now) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        learnings.append(LearningEntry(text: clean, dayKey: PlannerStorage.dateKey(for: date)))
+        persistLearnings()
+    }
+
+    func updateLearning(_ id: UUID, text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let index = learnings.firstIndex(where: { $0.id == id }) else { return }
+        learnings[index].text = clean
+        learnings[index].updatedAt = .now
+        persistLearnings()
+    }
+
+    /// الحذف لا يحدث إلا بطلب صريح من المستخدمة.
+    func deleteLearning(_ id: UUID) {
+        learnings.removeAll { $0.id == id }
+        persistLearnings()
+    }
+
+    /// ما سُجّل في شهر معيّن، الأحدث يومًا أولًا، وداخل اليوم بترتيب الكتابة.
+    func learnings(in month: Date) -> [LearningEntry] {
+        let calendar = PlannerCalendar.current
+        return learnings
+            .filter { entry in
+                guard let day = PlannerStorage.date(fromKey: entry.dayKey) else { return false }
+                return calendar.isDate(day, equalTo: month, toGranularity: .month)
+            }
+            .sorted { $0.dayKey == $1.dayKey ? $0.createdAt < $1.createdAt : $0.dayKey > $1.dayKey }
+    }
+
+    func learnings(onDayKey dayKey: String) -> [LearningEntry] {
+        learnings.filter { $0.dayKey == dayKey }.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    /// السنوات المتاحة لتصفح «تعلّمت اليوم».
+    var learningYears: [Int] {
+        let calendar = PlannerCalendar.current
+        let currentYear = calendar.component(.year, from: .now)
+        let earliest = learnings
+            .compactMap { PlannerStorage.date(fromKey: $0.dayKey) }
+            .map { calendar.component(.year, from: $0) }
+            .min() ?? currentYear
+        return Array(min(earliest, currentYear)...currentYear)
+    }
+
+    private func persistLearnings() {
+        PlannerStorage.saveLearnings(learnings)
+        // تنبيه المساء يُتخطّى إن سُجّل شيء اليوم.
+        recompute()
+    }
+
+    // MARK: - «اطلب»
+
+    /// يفهم طلبًا مكتوبًا بجملة عادية ويعيد مسودة تُعرض للتأكيد. لا يضيف شيئًا بنفسه.
+    func draftRequest(_ text: String) async -> SmartRequestDraft? {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !isPlanning else { return nil }
+        refreshAssistantAvailability()
+        guard isConnected else {
+            connectionMessage = PlannerAssistantError.unavailable(settings.provider).errorDescription
+            return nil
+        }
+        isPlanning = true
+        connectionMessage = nil
+        defer { isPlanning = false }
+        let now = Date()
+        do {
+            let provider = settings.provider
+            let request = try await PlannerAssistant(provider: provider, model: settings.model(for: provider))
+                .understandRequest(clean, date: now)
+            return makeDraft(from: request, text: clean, now: now)
+        } catch {
+            connectionMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// يحوّل ما فهمه النموذج إلى مسودة. التواريخ النسبية («بعد ٦ أشهر») تُحسب هنا بدقة لا في النموذج.
+    private func makeDraft(from request: AIRequest, text: String, now: Date) -> SmartRequestDraft {
+        let calendar = PlannerCalendar.current
+        let today = calendar.startOfDay(for: now)
+        var day: Date?
+        var timeMinutes = request.time.flatMap(Self.minutes(fromTime:))
+
+        switch request.whenType {
+        case "relative":
+            let amount = max(0, request.amount ?? 0)
+            switch request.unit {
+            case "minute", "hour":
+                let component: Calendar.Component = request.unit == "minute" ? .minute : .hour
+                if let exact = calendar.date(byAdding: component, value: amount, to: now) {
+                    day = calendar.startOfDay(for: exact)
+                    let parts = calendar.dateComponents([.hour, .minute], from: exact)
+                    timeMinutes = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+                }
+            case "day":
+                day = calendar.date(byAdding: .day, value: amount, to: today)
+            case "week":
+                day = calendar.date(byAdding: .day, value: amount * 7, to: today)
+            case "month":
+                day = calendar.date(byAdding: .month, value: amount, to: today)
+            case "year":
+                day = calendar.date(byAdding: .year, value: amount, to: today)
+            default:
+                day = nil
+            }
+        case "date":
+            day = request.date.flatMap(PlannerStorage.date(fromKey:))
+        default:
+            day = nil
+        }
+
+        let kind: SmartRequestKind
+        switch request.kind {
+        case "appointment": kind = .appointment
+        case "reminder": kind = .reminder
+        default: kind = .task
+        }
+        let baseDay = day ?? calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        let date = calendar.date(byAdding: .minute, value: timeMinutes ?? settings.reminderTimeMinutes, to: baseDay) ?? baseDay
+        let reminders = makeReminders(request.reminders).map { reminder -> TaskReminder in
+            var manual = reminder
+            manual.fromNotes = false
+            return manual
+        }
+
+        return SmartRequestDraft(
+            originalText: text,
+            kind: kind,
+            title: cleanedAssistantText(request.title),
+            notes: cleanedAssistantText(request.notes),
+            category: request.category == "work" ? .work : .personal,
+            priority: TaskPriority(rawValue: request.priority ?? "") ?? .normal,
+            date: date,
+            dateWasGiven: day != nil,
+            hasTime: timeMinutes != nil || kind == .appointment,
+            durationMinutes: request.durationMinutes.map { min(max($0, 5), 24 * 60) } ?? 60,
+            reminders: reminders,
+            question: request.kind == "unclear" ? (request.question.map { cleanedAssistantText($0) } ?? "لم يتضح الطلب، يرجى مراجعة التفاصيل.") : nil
+        )
+    }
+
+    /// يضيف المسودة بعد تأكيد المستخدمة، ويعيد رسالة قصيرة بما أُضيف.
+    @discardableResult
+    func add(_ draft: SmartRequestDraft) -> String? {
+        let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let calendar = PlannerCalendar.current
+        let dayText = PlannerCalendar.text(for: draft.date, format: "EEEE d MMMM yyyy")
+
+        if draft.kind == .appointment {
+            addAppointment(
+                title: title,
+                start: draft.date,
+                durationMinutes: draft.durationMinutes,
+                notes: draft.notes,
+                recurrence: .none
+            )
+            guard calendarMessage == nil else { return nil }
+            return "أُضيف الموعد «\(title)» إلى التقويم: \(dayText)، \(PlannerCalendar.text(for: draft.date, format: "h:mm a"))."
+        }
+
+        var reminders = draft.reminders
+        if draft.kind == .reminder {
+            // التذكير الأساسي: في الساعة المحددة، أو في «وقت التذكيرات اليومية» يوم الموعد.
+            if draft.hasTime {
+                let formatter = DateFormatter()
+                formatter.calendar = calendar
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = .current
+                formatter.dateFormat = "yyyy-MM-dd HH:mm"
+                reminders.insert(
+                    TaskReminder(
+                        label: "في الموعد، \(PlannerCalendar.text(for: draft.date, format: "h:mm a"))",
+                        minutesBeforeDeadline: nil,
+                        dateTime: formatter.string(from: draft.date),
+                        fromNotes: false
+                    ),
+                    at: 0
+                )
+            } else {
+                reminders.insert(
+                    TaskReminder(label: "عند الموعد", minutesBeforeDeadline: 0, dateTime: nil, fromNotes: false),
+                    at: 0
+                )
+            }
+        }
+        let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        tasks.append(
+            PlannerTask(
+                title: title,
+                deadline: draft.date,
+                category: draft.category,
+                notes: notes,
+                reminders: reminders,
+                // ما فُهم من الطلب لا يُرسل للنموذج مرة أخرى.
+                interpretedNotes: notes,
+                priority: draft.priority
+            )
+        )
+        persist()
+
+        var message = draft.kind == .reminder
+            ? "أُضيف التذكير «\(title)» ليوم \(dayText)."
+            : "أُضيفت المهمة «\(title)» وموعدها \(dayText)."
+        if let appear = listAppearanceDay(forDeadline: draft.date, relativeTo: .now) {
+            message += " تظهر في قائمتك من \(PlannerCalendar.text(for: appear, format: "d MMMM"))، وتراها الآن في التقويم الشهري."
+        }
+        return message
     }
 
     // MARK: - التقويم الشهري والسجل

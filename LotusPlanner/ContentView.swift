@@ -5,6 +5,8 @@ import SwiftUI
 private enum ComposerMode: String, CaseIterable, Identifiable {
     case task = "مهمة"
     case appointment = "موعد"
+    /// جملة عادية يفهمها النموذج ويجدولها بعد التأكيد.
+    case ask = "اطلب"
 
     var id: String { rawValue }
 }
@@ -37,6 +39,12 @@ struct ContentView: View {
     @State private var subtaskBeingEdited: SubtaskEditTarget?
     @State private var remindersBeingEdited: ReminderEditTarget?
     @State private var isMonthPickerPresented = false
+    @State private var isLearningsPresented = false
+    @State private var requestText = ""
+    @State private var requestDraft: SmartRequestDraft?
+    @State private var requestMessage: String?
+    /// أقسام فُتحت فيها قائمة «لاحقًا» (المهام البعيدة المخفية).
+    @State private var expandedLaterCategories: Set<TaskCategory> = []
 
     private var accent: Color { store.theme.accent }
     private var soft: Color { store.theme.soft }
@@ -75,6 +83,22 @@ struct ContentView: View {
         // بعد منح إذن الإشعارات أول مرة نعيد جدولتها (ما جُدول قبل الإذن قد يُرفض).
         .onChange(of: notifications.isAuthorized) { _, granted in
             if granted { store.recompute() }
+        }
+        .onReceive(notifications.$isLearningRequested) { requested in
+            guard requested else { return }
+            notifications.isLearningRequested = false
+            if store.settings.learningEnabled { isLearningsPresented = true }
+        }
+        .sheet(isPresented: $isLearningsPresented) {
+            LearningsView()
+                .environmentObject(store)
+        }
+        .sheet(item: $requestDraft) { draft in
+            SmartRequestSheet(draft: draft) { message in
+                requestMessage = message
+                requestText = ""
+            }
+            .environmentObject(store)
         }
         .onReceive(notifications.$isMorningCheckInRequested) { requested in
             guard requested else { return }
@@ -150,6 +174,9 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 themeToggle
                 settingsButton
+                if store.settings.learningEnabled {
+                    learningButton
+                }
             }
             .padding(12)
         }
@@ -169,6 +196,22 @@ struct ContentView: View {
         .help("الإعدادات")
     }
 
+
+    /// يفتح صفحة «تعلّمت اليوم» (أو ⌘L).
+    private var learningButton: some View {
+        Button {
+            isLearningsPresented = true
+        } label: {
+            Image(systemName: "book.closed.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(accent)
+                .padding(7)
+                .background(.white.opacity(0.55), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("l", modifiers: .command)
+        .help("تعلّمت اليوم (⌘L)")
+    }
 
     /// زر صغير يبدّل سمة الألوان بين «لوتس» و«نجوم».
     private var themeToggle: some View {
@@ -222,7 +265,7 @@ struct ContentView: View {
     private var taskComposer: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(composerMode == .task ? "إضافة مهمة جديدة" : "إضافة موعد")
+                Text(composerTitle)
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Picker("النوع", selection: $composerMode) {
@@ -232,12 +275,12 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 160)
+                .frame(width: 220)
             }
-            if composerMode == .task {
-                taskComposerFields
-            } else {
-                appointmentComposerFields
+            switch composerMode {
+            case .task: taskComposerFields
+            case .appointment: appointmentComposerFields
+            case .ask: askComposerFields
             }
         }
         .padding(18)
@@ -245,6 +288,63 @@ struct ContentView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 18)
                 .stroke(Color.secondary.opacity(0.16))
+        }
+    }
+
+    private var composerTitle: String {
+        switch composerMode {
+        case .task: "إضافة مهمة جديدة"
+        case .appointment: "إضافة موعد"
+        case .ask: "اطلب بجملتك"
+        }
+    }
+
+    /// «اطلب»: جملة عادية، والنموذج يقترح النوع والموعد، ولا يُضاف شيء إلا بعد التأكيد.
+    @ViewBuilder
+    private var askComposerFields: some View {
+        RTLTextEditor(text: $requestText)
+            .font(.body)
+            .frame(minHeight: 60)
+            .padding(8)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(alignment: .topLeading) {
+                if requestText.isEmpty {
+                    Text("مثال: بعد ٦ أشهر ذكّرني أحجز موعد مراجعة الأسنان")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                        .padding(12)
+                        .allowsHitTesting(false)
+                }
+            }
+        Text("يفهم النموذج طلبك ويحدد نوعه وموعده، ثم تظهر بطاقة للتأكيد قبل أي إضافة.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        if let requestMessage {
+            Label(requestMessage, systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(accent)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        Button {
+            requestMessage = nil
+            Task {
+                if let draft = await store.draftRequest(requestText) {
+                    requestDraft = draft
+                }
+            }
+        } label: {
+            HStack {
+                if store.isPlanning { ProgressView().controlSize(.small) }
+                Text(store.isPlanning ? "أفهم طلبك الآن…" : "افهم الطلب \(store.theme.symbol)")
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(requestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isPlanning || !store.isConnected)
+        if !store.isConnected {
+            Text("«اطلب» يحتاج \(store.providerName). يمكن اختيار المزوّد من الإعدادات.")
+                .font(.caption)
+                .foregroundStyle(.orange)
         }
     }
 
@@ -856,6 +956,7 @@ struct ContentView: View {
 
     private func taskSection(for category: TaskCategory, at date: Date) -> some View {
         let tasks = store.visibleTasks(at: date).filter { $0.category == category }
+        let laterTasks = store.laterTasks(at: date).filter { $0.category == category }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -878,12 +979,61 @@ struct ContentView: View {
                     if task.id != tasks.last?.id { Divider() }
                 }
             }
+
+            if !laterTasks.isEmpty {
+                laterSection(laterTasks, category: category, at: date)
+            }
         }
         .padding(18)
         .background(.background, in: RoundedRectangle(cornerRadius: 18))
         .overlay {
             RoundedRectangle(cornerRadius: 18)
                 .stroke(Color.secondary.opacity(0.16))
+        }
+    }
+
+    /// المهام البعيدة: مطوية افتراضيًا، وتظهر كل مهمة في القائمة تلقائيًا حين يقترب موعدها.
+    private func laterSection(_ laterTasks: [PlannerTask], category: TaskCategory, at date: Date) -> some View {
+        let isExpanded = expandedLaterCategories.contains(category)
+        return VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            Button {
+                if isExpanded {
+                    expandedLaterCategories.remove(category)
+                } else {
+                    expandedLaterCategories.insert(category)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar.badge.clock")
+                    Text("لاحقًا (\(laterTasks.count))")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption)
+                }
+                .foregroundStyle(accent)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("مهام موعدها بعيد، تظهر في القائمة حين يقترب")
+
+            if isExpanded {
+                ForEach(laterTasks) { task in
+                    VStack(alignment: .leading, spacing: 4) {
+                        taskRow(task)
+                        if let key = store.listVisibilityDateKey(for: task),
+                           let appear = PlannerStorage.date(fromKey: key) {
+                            Text("تظهر في القائمة من \(PlannerCalendar.text(for: appear, format: "d MMMM yyyy"))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 30)
+                        }
+                    }
+                    .opacity(0.85)
+                    if task.id != laterTasks.last?.id { Divider() }
+                }
+            }
         }
     }
 
@@ -1633,7 +1783,7 @@ private struct ReminderEditorSheet: View {
 }
 
 /// اختيار سريع لأي شهر وسنة لتصفح التقويم والإنجازات السابقة.
-private struct MonthYearPicker: View {
+struct MonthYearPicker: View {
     @Binding var selectedDate: Date
     let years: [Int]
     let accent: Color
