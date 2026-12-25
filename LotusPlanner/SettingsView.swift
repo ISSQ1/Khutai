@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// الإعدادات: المساعد الذكي، الإشعارات، التقويم والتذكيرات، وسعة اليوم.
@@ -9,6 +10,8 @@ struct SettingsSheet: View {
     /// اسم النموذج أثناء الكتابة؛ يُحفظ عند الضغط على Return أو عند الإغلاق.
     @State private var modelText = ""
     @State private var isResetConfirmationPresented = false
+    /// يُحفظ عند إغلاق الإعدادات.
+    @State private var writingVoiceText = ""
 
     init() {}
 
@@ -31,7 +34,7 @@ struct SettingsSheet: View {
                 assistantSection
                 notificationsSection
                 calendarSection
-                capacitySection
+                TaskListsSettingsSection()
                 farTasksSection
                 learningSection
                 resetSection
@@ -46,8 +49,12 @@ struct SettingsSheet: View {
         .onAppear {
             calendars = calendarService.availableCalendars()
             modelText = currentModel
+            writingVoiceText = store.settings.learningWritingVoice
         }
-        .onDisappear { commitModel() }
+        .onDisappear {
+            commitModel()
+            commitWritingVoice()
+        }
         .onChange(of: store.settings.provider) { oldProvider, _ in
             // نحفظ ما كُتب للمزوّد السابق قبل عرض نموذج المزوّد الجديد.
             let typed = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -196,28 +203,6 @@ struct SettingsSheet: View {
         }
     }
 
-    private var capacitySection: some View {
-        Section {
-            Stepper(
-                "الدوام: حتى \(TaskPlanningPreferences.durationText(store.settings.workCapacityMinutes)) يوميًا",
-                value: binding(\.workCapacityMinutes),
-                in: 30...720,
-                step: 30
-            )
-            Stepper(
-                "خارج الدوام: حتى \(TaskPlanningPreferences.durationText(store.settings.personalCapacityMinutes)) يوميًا",
-                value: binding(\.personalCapacityMinutes),
-                in: 0...480,
-                step: 30
-            )
-        } header: {
-            Text("سعة اليوم")
-        } footer: {
-            Text("تُستخدم لاقتراح يوم البدء لكل مهمة والتنبيه حين يزدحم اليوم.")
-                .font(.caption)
-        }
-    }
-
     private var farTasksSection: some View {
         Section {
             Toggle("إخفاء المهام البعيدة حتى يقترب موعدها", isOn: binding(\.hideFarTasks))
@@ -248,13 +233,109 @@ struct SettingsSheet: View {
                         .labelsHidden()
                         .disabled(!store.settings.learningReminderEnabled)
                 }
+                Toggle("تنبيه مراجعة نهاية الشهر", isOn: binding(\.learningMonthlyReviewEnabled))
+                HStack {
+                    Toggle("تنبيه «مما تعلّمت» صباحًا", isOn: binding(\.learningRecallEnabled))
+                    Spacer()
+                    DatePicker("", selection: timeBinding(\.learningRecallMinutes), displayedComponents: .hourAndMinute)
+                        .labelsHidden()
+                        .disabled(!store.settings.learningRecallEnabled)
+                }
+                Toggle("تصنيف الملاحظات الجديدة في أقسامها تلقائيًا", isOn: binding(\.learningAutoClassify))
+                bookSettings
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("أسلوبي في الكتابة")
+                    RTLTextEditor(text: $writingVoiceText)
+                        .frame(height: 70)
+                        .padding(6)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                    Text("وصف للأسلوب أو منشور نموذجي، ويُحاكى في «مسودة مقال».")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         } header: {
             Text("تعلّمت اليوم")
         } footer: {
-            Text("تُفتح من زر الكتاب أعلى النافذة أو بـ ⌘L. عند الإيقاف يبقى كل ما كتبته محفوظًا ويعود عند التفعيل. والتنبيه لا يصل في يوم سجّلت فيه شيئًا.")
+            Text("تُفتح من زر الكتاب أعلى النافذة أو بـ ⌘L. عند الإيقاف يبقى كل ما كتبته محفوظًا ويعود عند التفعيل. والتنبيه المسائي لا يصل في يوم سجّلت فيه شيئًا. «مما تعلّمت» يعيد ملاحظة كُتبت قبل أسبوع أو شهر.\nالتصنيف والأسئلة والمقالات تستخدم المزوّد المختار وتُحسب من اشتراكه، أما الكتاب والمراجعة فلا.")
                 .font(.caption)
         }
+    }
+
+    @ViewBuilder
+    private var bookSettings: some View {
+        Toggle("«كتابي»: صفحة منظمة من ملاحظاتي", isOn: Binding(
+            get: { store.settings.learningBookEnabled },
+            set: { isOn in
+                // لا يُفعَّل قبل اختيار مجلد.
+                if isOn && store.settings.learningBookFolderPath == nil {
+                    chooseBookFolder()
+                } else {
+                    binding(\.learningBookEnabled).wrappedValue = isOn
+                }
+            }
+        ))
+        if store.settings.learningBookEnabled, let path = store.settings.learningBookFolderPath {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("المجلد: \(folderDisplayName(path))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let message = store.bookMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("تغيير المجلد…") { chooseBookFolder() }
+                    Button("أعد بناء الكتاب") { Task { await store.rebuildBook() } }
+                }
+            }
+        }
+    }
+
+    /// مجلد iCloud Drive إن كان مفعّلًا على الجهاز.
+    private var iCloudDriveURL: URL? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func folderDisplayName(_ path: String) -> String {
+        if let cloud = iCloudDriveURL, path.hasPrefix(cloud.path) {
+            let rest = path.dropFirst(cloud.path.count).split(separator: "/").joined(separator: " ‹ ")
+            return rest.isEmpty ? "iCloud Drive" : "iCloud Drive ‹ \(rest)"
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+    }
+
+    /// يختار مجلد الكتاب. الاقتراح الأول مجلد «خُطاي» في iCloud Drive.
+    private func chooseBookFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "اختيار المجلد"
+        panel.message = "المجلد الذي يُحفظ فيه «كتابي». المقترح: مجلد «خُطاي» داخل iCloud Drive، ليُفتح من الآيفون أيضًا."
+        if let cloud = iCloudDriveURL {
+            let suggested = cloud.appendingPathComponent("خُطاي", isDirectory: true)
+            try? FileManager.default.createDirectory(at: suggested, withIntermediateDirectories: true)
+            panel.directoryURL = FileManager.default.fileExists(atPath: suggested.path) ? suggested : cloud
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var settings = store.settings
+        settings.learningBookFolderPath = url.path
+        settings.learningBookEnabled = true
+        store.updateSettings(settings)
+    }
+
+    private func commitWritingVoice() {
+        let text = writingVoiceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text != store.settings.learningWritingVoice else { return }
+        var settings = store.settings
+        settings.learningWritingVoice = text
+        store.updateSettings(settings)
     }
 
     private var resetSection: some View {

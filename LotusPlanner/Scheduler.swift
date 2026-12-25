@@ -21,9 +21,15 @@ struct SchedulerInput {
     var tasks: [PlannerTask]
     /// دقائق المواعيد المسجّلة في كل يوم (yyyy-MM-dd).
     var busyMinutesByDay: [String: Int]
-    var workCapacity: Int
-    var personalCapacity: Int
+    /// السعة اليومية بالدقائق لكل قائمة ظاهرة.
+    var capacityByList: [String: Int]
     var today: Date
+
+    /// قائمة المهمة؛ وما كانت قائمته غير معروفة يُحسب على قائمته الأصلية.
+    func listID(of task: PlannerTask) -> String {
+        if let listID = task.listID, capacityByList[listID] != nil { return listID }
+        return task.category.rawValue
+    }
 }
 
 /// جدولة محلية ثابتة النتائج: تُحسب في كل مرة من البيانات نفسها،
@@ -33,9 +39,9 @@ enum TaskScheduler {
         let calendar = PlannerCalendar.current
         let todayStart = calendar.startOfDay(for: input.today)
         let todayKey = PlannerStorage.dateKey(for: todayStart)
-        let dayBudget = max(0, input.workCapacity) + max(0, input.personalCapacity)
+        let dayBudget = input.capacityByList.values.reduce(0) { $0 + max(0, $1) }
 
-        var allocated: [String: [TaskCategory: Int]] = [:]
+        var allocated: [String: [String: Int]] = [:]
         var result: [UUID: TaskScheduleInfo] = [:]
 
         // الأقرب موعدًا أولًا، ثم الأعلى أولوية، ثم الأقدم إنشاءً.
@@ -49,14 +55,16 @@ enum TaskScheduler {
 
         // الخطوات التي حددت المستخدمة أيامها تُحجز في أيامها أولًا ولا يُعاد توزيعها.
         for task in pending {
+            let listID = input.listID(of: task)
             for step in task.subtasks where !step.isDone {
                 guard let key = step.scheduledDate, key >= todayKey,
                       let minutes = step.estimatedMinutes, minutes > 0 else { continue }
-                allocated[key, default: [:]][task.category, default: 0] += minutes
+                allocated[key, default: [:]][listID, default: 0] += minutes
             }
         }
 
         for task in pending {
+            let listID = input.listID(of: task)
             let deadlineDay = calendar.startOfDay(for: task.deadline)
             let isOverdue = deadlineDay < todayStart
             let earliest = earliestStartDay(for: task, todayStart: todayStart)
@@ -121,22 +129,22 @@ enum TaskScheduler {
             let minSession = max(0, task.planning?.minSessionMinutes ?? 0)
             let spread = max(1, task.planning?.spreadOverDays ?? 1)
             let perDayLimit = max(Int((Double(remaining) / Double(spread)).rounded(.up)), minSession)
-            let capacity = task.category == .work ? input.workCapacity : input.personalCapacity
+            let capacity = input.capacityByList[listID] ?? 0
 
             var left = remaining
             var usedDays: [String: Int] = [:]
             for candidate in candidateDays where left > 0 {
                 let key = PlannerStorage.dateKey(for: candidate)
                 let busy = input.busyMinutesByDay[key] ?? 0
-                let categoryUsed = allocated[key]?[task.category] ?? 0
+                let listUsed = allocated[key]?[listID] ?? 0
                 let totalUsed = allocated[key]?.values.reduce(0, +) ?? 0
-                let free = max(0, min(capacity - categoryUsed, dayBudget - busy - totalUsed))
+                let free = max(0, min(capacity - listUsed, dayBudget - busy - totalUsed))
                 var amount = min(free, left, perDayLimit)
                 if amount < min(minSession, left) { amount = 0 } // لا يتسع اليوم لجلسة كاملة
                 if amount > 0 {
                     usedDays[key] = amount
                     left -= amount
-                    allocated[key, default: [:]][task.category, default: 0] += amount
+                    allocated[key, default: [:]][listID, default: 0] += amount
                 }
             }
 

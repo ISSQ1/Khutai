@@ -11,6 +11,37 @@ struct PlannedNotification {
     let isMorningSummary: Bool
     /// تنبيه «تعلّمت اليوم»: الضغط عليه يفتح صفحتها.
     var opensLearning = false
+    /// ما يُفتح داخل الصفحة عند الضغط: مراجعة شهر أو ملاحظة بعينها.
+    var learningTarget: LearningTarget?
+}
+
+/// وجهة داخل صفحة «تعلّمت اليوم» يفتحها تنبيه.
+enum LearningTarget: Equatable {
+    /// مراجعة شهر بصيغة yyyy-MM.
+    case review(monthKey: String)
+    case entry(UUID)
+
+    static let userInfoKey = "khutai.learning-target"
+
+    /// صيغة نصية تُحمل في الإشعار.
+    var storedValue: String {
+        switch self {
+        case .review(let monthKey): "review:\(monthKey)"
+        case .entry(let id): "entry:\(id.uuidString)"
+        }
+    }
+
+    init?(storedValue: String) {
+        let parts = storedValue.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return nil }
+        switch parts[0] {
+        case "review": self = .review(monthKey: parts[1])
+        case "entry":
+            guard let id = UUID(uuidString: parts[1]) else { return nil }
+            self = .entry(id)
+        default: return nil
+        }
+    }
 }
 
 /// الإشعارات المحلية: ملخص الصباح، المواعيد، بدء المهام، والمواعيد النهائية.
@@ -24,6 +55,8 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
     @Published var isMorningCheckInRequested = false
     /// يصبح true عند الضغط على تنبيه «تعلّمت اليوم»، فتفتح صفحتها.
     @Published var isLearningRequested = false
+    /// وجهة آخر تنبيه «تعلّمت اليوم» ضُغط عليه، إن كانت له وجهة محددة.
+    var learningTarget: LearningTarget?
     @Published private(set) var isAuthorized = false
     /// معرّفات ما جدولناه آخر مرة، فنستبدلها وحدها (ولا نمس إشعار التجربة).
     private var scheduledIDs: Set<String> = []
@@ -70,6 +103,9 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
                 content.categoryIdentifier = Self.morningCategory
             } else if item.opensLearning {
                 content.categoryIdentifier = Self.learningCategory
+                if let target = item.learningTarget {
+                    content.userInfo = [LearningTarget.userInfoKey: target.storedValue]
+                }
             }
             let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: item.fireDate)
             let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
@@ -113,11 +149,13 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
         let category = response.notification.request.content.categoryIdentifier
         let isMorning = category == NotificationService.morningCategory
         let isLearning = category == NotificationService.learningCategory
+        let storedTarget = response.notification.request.content.userInfo[LearningTarget.userInfoKey] as? String
         Task { @MainActor in
             NSApp.activate()
             if isMorning {
                 NotificationService.shared.isMorningCheckInRequested = true
             } else if isLearning {
+                NotificationService.shared.learningTarget = storedTarget.flatMap(LearningTarget.init(storedValue:))
                 NotificationService.shared.isLearningRequested = true
             }
         }

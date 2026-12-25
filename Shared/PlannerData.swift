@@ -59,6 +59,42 @@ enum TaskCategory: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// قائمة مهام. الأصليتان («الدوام» و«خارج الدوام») معرّفاهما `work` و`personal`، والبقية تضيفها المستخدمة.
+struct TaskList: Codable, Identifiable, Hashable {
+    let id: String
+    var title: String
+    /// السعة اليومية للقوائم المضافة. سعة الأصليتين تبقى في الإعدادات كما كانت.
+    var capacityMinutes: Int
+    var isHidden: Bool
+    var createdAt: Date
+
+    static let originals = TaskCategory.allCases.map { category in
+        TaskList(id: category.rawValue, title: category.title, createdAt: Date(timeIntervalSince1970: 0))
+    }
+
+    var isOriginal: Bool { TaskCategory(rawValue: id) != nil }
+
+    /// قائمة أصلية لم تتغير تسميتها.
+    var hasOriginalTitle: Bool { TaskCategory(rawValue: id)?.title == title }
+
+    init(id: String, title: String, capacityMinutes: Int = 120, isHidden: Bool = false, createdAt: Date = .now) {
+        self.id = id
+        self.title = title
+        self.capacityMinutes = capacityMinutes
+        self.isHidden = isHidden
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "قائمة"
+        capacityMinutes = try container.decodeIfPresent(Int.self, forKey: .capacityMinutes) ?? 120
+        isHidden = try container.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
+    }
+}
+
 struct PlannerTask: Codable, Identifiable, Hashable {
     let id: UUID
     var title: String
@@ -93,6 +129,8 @@ struct PlannerTask: Codable, Identifiable, Hashable {
     var nextOccurrenceID: UUID?
     /// أول يوم بدء مقترح سُجّل للمهمة، حتى لا يتكرر تذكير البدء كل يوم.
     var startReminderDateKey: String?
+    /// قائمة أضافتها المستخدمة. nil = المهمة في إحدى القائمتين الأصليتين بحسب `category`.
+    var listID: String?
 
     init(
         id: UUID = UUID(),
@@ -132,6 +170,7 @@ struct PlannerTask: Codable, Identifiable, Hashable {
         self.reminderExternalID = nil
         self.nextOccurrenceID = nil
         self.startReminderDateKey = nil
+        self.listID = nil
     }
 
     var trimmedNotes: String {
@@ -191,6 +230,7 @@ extension PlannerTask {
         reminderExternalID = try container.decodeIfPresent(String.self, forKey: .reminderExternalID)
         nextOccurrenceID = try container.decodeIfPresent(UUID.self, forKey: .nextOccurrenceID)
         startReminderDateKey = try container.decodeIfPresent(String.self, forKey: .startReminderDateKey)
+        listID = try container.decodeIfPresent(String.self, forKey: .listID)
     }
 }
 
@@ -300,6 +340,21 @@ struct PlannerSettings: Codable, Equatable {
     var learningReminderEnabled = true
     /// وقت تنبيه «تعلّمت اليوم» بالدقائق من منتصف الليل (٩ مساءً افتراضيًا).
     var learningReminderMinutes = 21 * 60
+    /// تصنيف الملاحظات الجديدة في أقسامها تلقائيًا (يستخدم المزوّد المختار).
+    var learningAutoClassify = true
+    /// بناء «كتابي» وتحديثه في مجلد تختاره المستخدمة. لا يعمل قبل اختيار مجلد.
+    var learningBookEnabled = false
+    var learningBookFolderPath: String?
+    /// آخر اختيارات «مسودة مقال»، وتُعرض افتراضيًا في المرة التالية.
+    var learningArticleLanguage = LearningPostLanguage.arabic.rawValue
+    var learningPostLength = LearningPostLength.medium.rawValue
+    var learningPostStyle = LearningPostStyle.educational.rawValue
+    /// نص حر يصف أسلوب الكتابة، أو منشور يُحاكى أسلوبه.
+    var learningWritingVoice = ""
+    var learningMonthlyReviewEnabled = true
+    /// تنبيه «مما تعلّمت»: يعيد ملاحظة كُتبت قبل أسبوع أو شهر.
+    var learningRecallEnabled = false
+    var learningRecallMinutes = 10 * 60
 
     /// المهام البعيدة لا تظهر في القائمة حتى يقترب موعدها، وتبقى ظاهرة في التقويم الشهري.
     var hideFarTasks = true
@@ -343,6 +398,16 @@ struct PlannerSettings: Codable, Equatable {
         learningEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningEnabled)) ?? defaults.learningEnabled
         learningReminderEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningReminderEnabled)) ?? defaults.learningReminderEnabled
         learningReminderMinutes = (try? container.decodeIfPresent(Int.self, forKey: .learningReminderMinutes)) ?? defaults.learningReminderMinutes
+        learningAutoClassify = (try? container.decodeIfPresent(Bool.self, forKey: .learningAutoClassify)) ?? defaults.learningAutoClassify
+        learningBookEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningBookEnabled)) ?? defaults.learningBookEnabled
+        learningBookFolderPath = (try? container.decodeIfPresent(String.self, forKey: .learningBookFolderPath)) ?? defaults.learningBookFolderPath
+        learningArticleLanguage = (try? container.decodeIfPresent(String.self, forKey: .learningArticleLanguage)) ?? defaults.learningArticleLanguage
+        learningPostLength = (try? container.decodeIfPresent(String.self, forKey: .learningPostLength)) ?? defaults.learningPostLength
+        learningPostStyle = (try? container.decodeIfPresent(String.self, forKey: .learningPostStyle)) ?? defaults.learningPostStyle
+        learningWritingVoice = (try? container.decodeIfPresent(String.self, forKey: .learningWritingVoice)) ?? defaults.learningWritingVoice
+        learningMonthlyReviewEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningMonthlyReviewEnabled)) ?? defaults.learningMonthlyReviewEnabled
+        learningRecallEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .learningRecallEnabled)) ?? defaults.learningRecallEnabled
+        learningRecallMinutes = (try? container.decodeIfPresent(Int.self, forKey: .learningRecallMinutes)) ?? defaults.learningRecallMinutes
         hideFarTasks = (try? container.decodeIfPresent(Bool.self, forKey: .hideFarTasks)) ?? defaults.hideFarTasks
         farTaskLeadDays = (try? container.decodeIfPresent(Int.self, forKey: .farTaskLeadDays)) ?? defaults.farTaskLeadDays
     }
@@ -536,6 +601,226 @@ struct LearningEntry: Codable, Identifiable, Hashable {
     }
 }
 
+/// قسم في كتاب «تعلّمت اليوم». العمق مستويان فقط: رئيسي (`parentID == nil`) وفرعي.
+struct LearningTopic: Codable, Identifiable, Hashable {
+    let id: UUID
+    var title: String
+    var parentID: UUID?
+    var createdAt: Date
+    /// اقترحه النموذج ولم تعدّله المستخدمة بعد. «تراجع عن التنظيم» يمسح هذه الأقسام وحدها.
+    var isSuggested: Bool
+    /// أُنشئ تلقائيًا لملاحظة جديدة ولم يُفتح بعد.
+    var isNew: Bool
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        parentID: UUID? = nil,
+        createdAt: Date = .now,
+        isSuggested: Bool = false,
+        isNew: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.parentID = parentID
+        self.createdAt = createdAt
+        self.isSuggested = isSuggested
+        self.isNew = isNew
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "بلا اسم"
+        parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
+        isSuggested = try container.decodeIfPresent(Bool.self, forKey: .isSuggested) ?? false
+        isNew = try container.decodeIfPresent(Bool.self, forKey: .isNew) ?? false
+    }
+}
+
+/// قسم ملاحظة واحدة. ما تختاره المستخدمة بنفسها (`isManual`) لا يغيّره النموذج أبدًا.
+struct LearningAssignment: Codable, Hashable {
+    var topicID: UUID
+    var isManual: Bool
+    /// نص الملاحظة وقت التصنيف؛ إن عُدّل النص لاحقًا يُعاد اقتراح القسم (للتلقائي فقط).
+    var classifiedText: String
+
+    init(topicID: UUID, isManual: Bool, classifiedText: String) {
+        self.topicID = topicID
+        self.isManual = isManual
+        self.classifiedText = classifiedText
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        topicID = try container.decode(UUID.self, forKey: .topicID)
+        isManual = try container.decodeIfPresent(Bool.self, forKey: .isManual) ?? false
+        classifiedText = try container.decodeIfPresent(String.self, forKey: .classifiedText) ?? ""
+    }
+}
+
+/// أقسام «تعلّمت اليوم» وحالة المراجعة. تُحفظ في ملف جانبي، ولا تحمل نصوص الملاحظات الأصلية.
+struct LearningLibrary: Codable, Equatable {
+    var topics: [LearningTopic] = []
+    /// معرّف الملاحظة (uuidString) ← قسمها.
+    var assignments: [String: LearningAssignment] = [:]
+    /// الأشهر التي انتهت مراجعتها، بصيغة yyyy-MM.
+    var reviewedMonths: [String] = []
+    /// معرّفات الملاحظات التي رُوجعت في مراجعة نهاية الشهر.
+    var reviewedEntryIDs: [String] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        topics = try container.decodeIfPresent([LearningTopic].self, forKey: .topics) ?? []
+        assignments = try container.decodeIfPresent([String: LearningAssignment].self, forKey: .assignments) ?? [:]
+        reviewedMonths = try container.decodeIfPresent([String].self, forKey: .reviewedMonths) ?? []
+        reviewedEntryIDs = try container.decodeIfPresent([String].self, forKey: .reviewedEntryIDs) ?? []
+    }
+}
+
+enum LearningDraftKind: String, Codable, Hashable {
+    case article
+    case deepDive
+    case apply
+    /// جواب من «اسأل ملاحظاتي» اختارت المستخدمة حفظه.
+    case answer
+
+    var title: String {
+        switch self {
+        case .article: "مقال"
+        case .deepDive: "تعمّق"
+        case .apply: "تطبيق"
+        case .answer: "جواب"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .article: "doc.richtext"
+        case .deepDive: "text.magnifyingglass"
+        case .apply: "checklist"
+        case .answer: "questionmark.bubble"
+        }
+    }
+}
+
+/// نص كتبه النموذج من ملاحظات المستخدمة. يبقى منفصلًا عن الملاحظات دائمًا.
+struct LearningDraft: Codable, Identifiable, Hashable {
+    let id: UUID
+    var kind: LearningDraftKind
+    var topicID: UUID?
+    var title: String
+    var body: String
+    /// الملاحظات التي بُنيت عليها المسودة.
+    var sourceEntryIDs: [UUID]
+    var createdAt: Date
+    var updatedAt: Date?
+    /// للمقالات: علامة «منشور» تضعها المستخدمة بنفسها.
+    var isPublished: Bool
+    var language: String
+    /// صياغة بديلة تنتظر الاختيار؛ النص الحالي يبقى حتى تُعتمد.
+    var alternativeTitle: String?
+    var alternativeBody: String?
+
+    init(
+        id: UUID = UUID(),
+        kind: LearningDraftKind,
+        topicID: UUID? = nil,
+        title: String,
+        body: String,
+        sourceEntryIDs: [UUID] = [],
+        createdAt: Date = .now,
+        language: String = LearningPostLanguage.arabic.rawValue
+    ) {
+        self.id = id
+        self.kind = kind
+        self.topicID = topicID
+        self.title = title
+        self.body = body
+        self.sourceEntryIDs = sourceEntryIDs
+        self.createdAt = createdAt
+        self.updatedAt = nil
+        self.isPublished = false
+        self.language = language
+        self.alternativeTitle = nil
+        self.alternativeBody = nil
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        kind = try container.decodeIfPresent(LearningDraftKind.self, forKey: .kind) ?? .article
+        topicID = try container.decodeIfPresent(UUID.self, forKey: .topicID)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
+        sourceEntryIDs = try container.decodeIfPresent([UUID].self, forKey: .sourceEntryIDs) ?? []
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+        isPublished = try container.decodeIfPresent(Bool.self, forKey: .isPublished) ?? false
+        language = try container.decodeIfPresent(String.self, forKey: .language) ?? LearningPostLanguage.arabic.rawValue
+        alternativeTitle = try container.decodeIfPresent(String.self, forKey: .alternativeTitle)
+        alternativeBody = try container.decodeIfPresent(String.self, forKey: .alternativeBody)
+    }
+}
+
+enum LearningPostLength: String, CaseIterable, Identifiable {
+    case short
+    case medium
+    case long
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .short: "قصير"
+        case .medium: "متوسط"
+        case .long: "مقال"
+        }
+    }
+
+    /// عدد الكلمات التقريبي المطلوب من النموذج.
+    var words: Int {
+        switch self {
+        case .short: 120
+        case .medium: 300
+        case .long: 700
+        }
+    }
+}
+
+enum LearningPostStyle: String, CaseIterable, Identifiable {
+    case educational
+    case personal
+    case points
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .educational: "تعليمي مباشر"
+        case .personal: "تجربة شخصية"
+        case .points: "نقاط مختصرة"
+        }
+    }
+}
+
+enum LearningPostLanguage: String, CaseIterable, Identifiable {
+    case arabic = "ar"
+    case english = "en"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .arabic: "عربي"
+        case .english: "إنجليزي"
+        }
+    }
+}
+
 struct PlannerAchievement: Codable, Identifiable, Hashable {
     let taskID: String
     let title: String
@@ -576,7 +861,12 @@ struct DailyPlan: Codable, Hashable {
 }
 
 enum PlannerStorage {
+#if KHUTAI_TESTS
+    /// الاختبارات تعمل على مجلد مؤقت ومساحة منفصلة، فلا تلمس البيانات الحقيقية أبدًا.
+    static let suiteName = "khutai.logic-tests"
+#else
     static let suiteName = "group.com.shatha.lotusplanner"
+#endif
     private static let tasksKey = "planner.tasks.v1"
     private static let dailyPlanKey = "planner.daily-plan.v1"
     private static let completedStepsKey = "planner.completed-steps.v1"
@@ -584,10 +874,17 @@ enum PlannerStorage {
     private static let logger = Logger(subsystem: "com.shatha.lotusplanner", category: "storage")
 
     private static let accountHomeURL: URL = {
+#if KHUTAI_TESTS
+        guard let path = ProcessInfo.processInfo.environment["KHUTAI_TEST_HOME"], !path.isEmpty else {
+            fatalError("KHUTAI_TEST_HOME غير محدد")
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+#else
         guard let account = getpwuid(getuid()) else {
             return FileManager.default.homeDirectoryForCurrentUser
         }
         return URL(fileURLWithPath: String(cString: account.pointee.pw_dir), isDirectory: true)
+#endif
     }()
 
     private static let storageDirectoryURL = accountHomeURL
@@ -601,6 +898,11 @@ enum PlannerStorage {
     private static let settingsURL = storageDirectoryURL.appendingPathComponent("settings.json")
     private static let widgetSnapshotURL = storageDirectoryURL.appendingPathComponent("widget-snapshot.json")
     private static let learningsURL = storageDirectoryURL.appendingPathComponent("learnings.json")
+    private static let listsURL = storageDirectoryURL.appendingPathComponent("lists.json")
+    private static let learningTopicsURL = storageDirectoryURL.appendingPathComponent("learning-topics.json")
+    private static let learningDraftsURL = storageDirectoryURL.appendingPathComponent("learning-drafts.json")
+    /// ملفات «تعلّمت اليوم» الثلاثة، لنسخها مع الكتاب.
+    static let learningFileURLs = [learningsURL, learningTopicsURL, learningDraftsURL]
     /// مجلد النسخ الاحتياطية بجوار مجلد البيانات لا داخله، فلا يمسّه «البدء من جديد».
     static let backupsDirectoryURL = accountHomeURL
         .appendingPathComponent("Library/Application Support/KhutayPlanner-Backups", isDirectory: true)
@@ -718,6 +1020,16 @@ enum PlannerStorage {
         write(settings, to: settingsURL)
     }
 
+    /// nil = لم تُعدَّل القوائم بعد، فتُستخدم القائمتان الأصليتان.
+    static func loadLists() -> [TaskList]? {
+        loadSidecar(from: listsURL)
+    }
+
+    @discardableResult
+    static func saveLists(_ lists: [TaskList]) -> Bool {
+        write(lists, to: listsURL)
+    }
+
     // MARK: - تعلّمت اليوم
 
     static func loadLearnings() -> [LearningEntry] {
@@ -737,6 +1049,36 @@ enum PlannerStorage {
     @discardableResult
     static func saveLearnings(_ entries: [LearningEntry]) -> Bool {
         write(entries, to: learningsURL)
+    }
+
+    static func loadLearningLibrary() -> LearningLibrary {
+        loadSidecar(from: learningTopicsURL) ?? LearningLibrary()
+    }
+
+    @discardableResult
+    static func saveLearningLibrary(_ library: LearningLibrary) -> Bool {
+        write(library, to: learningTopicsURL)
+    }
+
+    static func loadLearningDrafts() -> [LearningDraft] {
+        loadSidecar(from: learningDraftsURL) ?? []
+    }
+
+    @discardableResult
+    static func saveLearningDrafts(_ drafts: [LearningDraft]) -> Bool {
+        write(drafts, to: learningDraftsURL)
+    }
+
+    /// يقرأ ملفًا جانبيًا. إن تعذرت قراءته تُحفظ نسخة منه قبل أي كتابة جديدة حتى لا يضيع.
+    private static func loadSidecar<Value: Decodable>(from fileURL: URL) -> Value? {
+        if let value: Value = read(from: fileURL) { return value }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let name = fileURL.deletingPathExtension().lastPathComponent
+        let backupURL = storageDirectoryURL.appendingPathComponent("\(name).unreadable-\(stamp).json")
+        try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+        logger.error("تعذرت قراءة ملف جانبي؛ حُفظت نسخة منه باسم \(backupURL.lastPathComponent, privacy: .public)")
+        return nil
     }
 
     // MARK: - النسخ الاحتياطية
@@ -795,7 +1137,10 @@ enum PlannerStorage {
         // «تعلّمت اليوم» منفصلة عن المهام، فلا يمسحها «البدء من جديد».
         let keep: Set<String> = [
             tasksURL.lastPathComponent, themeURL.lastPathComponent,
-            settingsURL.lastPathComponent, learningsURL.lastPathComponent
+            settingsURL.lastPathComponent, learningsURL.lastPathComponent,
+            learningTopicsURL.lastPathComponent, learningDraftsURL.lastPathComponent,
+            // القوائم إعداد لا بيانات مهام.
+            listsURL.lastPathComponent
         ]
         let files = (try? fileManager.contentsOfDirectory(at: storageDirectoryURL, includingPropertiesForKeys: nil)) ?? []
         for file in files where !keep.contains(file.lastPathComponent) {

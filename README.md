@@ -38,11 +38,15 @@ Two color themes, switchable from the button at the top of the window. Your choi
 
 **Far-off tasks stay out of the way.** Tasks due far in the future are kept under "Later" until they get close (a week, two weeks or a month before, your choice), while staying visible in the monthly calendar. Their reminders still arrive on time.
 
-**«تعلّمت اليوم», a daily learning log.** A separate page, opened from the book button or ⌘L, to write one thing you learned each day, browsable month by month and kept permanently. It has its own on/off switch and an optional evening reminder (9 PM by default) that skips days you already wrote something.
+**«تعلّمت اليوم», a daily learning log.** A separate page, opened from the book button or ⌘L, to write one thing you learned each day, browsable month by month and kept permanently. It has its own on/off switch and an optional evening reminder (9 PM by default) that skips days you already wrote something. On top of the log, all optional:
+- **Topics.** The AI suggests topics and subtopics for your notes. You review and edit the proposal on a card before anything is saved, and you can undo it. New notes are filed automatically, and you can move any note yourself. The text of your notes is never changed.
+- **«كتابي», your notes as a book.** Khutai keeps a readable, self-contained web page, a Markdown copy and a data copy in a folder you choose, and updates them as you write.
+- **An assistant for your notes.** Ask a question and get an answer built from what you wrote, with the notes it used. For any topic: go deeper, draft an article or a post, or turn it into practical steps that become a task only after you confirm.
+- **Looking back.** A monthly review, and an occasional «مما تعلّمت» notification with an older note.
 
 **Your data is backed up automatically.** The first time a new version runs, it copies your data folder to `~/Library/Application Support/KhutayPlanner-Backups/` before touching anything. `./build.sh --install` and «البدء من جديد» do the same.
 
-**Two separate tracks.** "Work" and "Personal", and a task can move between them at any time.
+**Your own lists.** Start with "Work" and "Personal", rename them, reorder them, and add more (up to eight), each with its own daily capacity. A task can move between lists at any time. Deleting a list you added first asks where its tasks should go, so no task is ever lost.
 
 **Monthly calendar and permanent history.** Deadlines and appointments marked on a compact calendar, with the main tasks you completed listed underneath. Browse any month or year; nothing is deleted automatically.
 
@@ -62,7 +66,7 @@ Two color themes, switchable from the button at the top of the window. Your choi
 | **OS** | macOS 14.0 (Sonoma) or later |
 | **AI (optional)** | [ChatGPT for macOS](https://openai.com/chatgpt/download) signed in, **or** [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude` command) signed in |
 
-Without an AI tool the app still works as a full planner; only reading task descriptions and suggesting steps need it.
+Without an AI tool the app still works as a full planner and learning log. The AI is only needed to read task descriptions, suggest steps, understand a request written as a sentence, organize notes into topics and answer questions about them.
 
 ---
 
@@ -149,7 +153,9 @@ The AI runs by invoking a command-line tool installed **locally** on your Mac (`
 
 Calendar and Reminders are accessed through Apple's EventKit on your Mac, only after you allow it.
 
-**All app data stays local**, in `~/Library/Application Support/KhutayPlanner/`. No tracking, no analytics, no ads, no stored API keys.
+When you use an AI feature, the text it needs (the task description, your request, or the learning notes involved) is sent through that tool to your ChatGPT or Claude account. Automatic filing of new notes can be turned off in Settings.
+
+**All app data stays local**, in `~/Library/Application Support/KhutayPlanner/`, plus the «كتابي» folder if you choose one. If that folder is synced by a cloud service, the book is synced with it. No tracking, no analytics, no ads, no stored API keys.
 
 The tools are looked up in these locations:
 
@@ -187,6 +193,7 @@ The script builds a universal app (Apple Silicon and Intel), signs it locally, a
 ```bash
 ./build.sh --install   # build, then replace the copy in /Applications
 ./build.sh --package   # build, then produce dist/Khutai.zip with its SHA-256
+./test.sh              # run the logic tests in a temporary folder, never on your data
 ```
 
 ### Project layout
@@ -199,12 +206,22 @@ LotusPlanner/
     PlannerStore.swift           app state and logic
     AIPlanner.swift              Codex / Claude invocation and parsing
     Scheduler.swift              suggested start days and capacity
+    TaskListLogic.swift          task list rules (rename, reorder, delete safely)
+    TaskListsView.swift          list picker and list settings
+    SmartRequest.swift           ask in a sentence
+    LearningsView.swift          the daily learning log
+    LearningLogic.swift          topics, reviews and matching rules
+    LearningTopicsView.swift     topics and the proposal card
+    LearningAssistantView.swift  questions, drafts and steps
+    LearningBook.swift           the «كتابي» files
     CalendarSync.swift           Calendar and Reminders (EventKit)
     NotificationService.swift    local notifications
 LotusPlannerWidget/
     LotusPlannerWidget.swift     desktop widget
 Shared/
     PlannerData.swift            models, themes, settings, storage
+Tests/
+    LogicTests.swift             logic tests, run by test.sh
 ```
 
 SwiftUI, WidgetKit, EventKit and UserNotifications. No external dependencies.
@@ -214,10 +231,10 @@ SwiftUI, WidgetKit, EventKit and UserNotifications. No external dependencies.
 ## FAQ
 
 **Does it use up my ChatGPT or Claude quota?**
-Yes, only when it reads a task description or suggests steps. Tasks without a description never call the AI. Nothing is billed to me and I never see your data or usage.
+Yes, only when it reads a task description, suggests steps, understands a request, or works on your learning notes. Tasks without a description never call the AI. Nothing is billed to me and I never see your data or usage.
 
 **Can I use it without an AI subscription?**
-Yes. Everything works as a planner; descriptions simply aren't interpreted.
+Yes. Everything works as a planner and a learning log; descriptions simply aren't interpreted and notes aren't organized for you.
 
 **Is it Arabic only?**
 Yes, the interface is fully Arabic with right-to-left layout.

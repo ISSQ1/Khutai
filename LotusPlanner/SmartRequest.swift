@@ -16,7 +16,7 @@ struct SmartRequestDraft: Identifiable {
     var kind: SmartRequestKind
     var title: String
     var notes: String
-    var category: TaskCategory
+    var listID: String
     var priority: TaskPriority
     /// اليوم والساعة معًا (الساعة تُستخدم إن كان `hasTime`).
     var date: Date
@@ -116,14 +116,9 @@ struct SmartRequestSheet: View {
 
             if draft.kind != .appointment {
                 HStack(spacing: 14) {
-                    Picker("القسم", selection: $draft.category) {
-                        ForEach(TaskCategory.allCases) { item in
-                            Text(item.title).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 220)
+                    TaskListPicker(selection: $draft.listID)
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
                     Picker("الأولوية", selection: $draft.priority) {
                         ForEach(TaskPriority.allCases) { item in
                             Text(item.title).tag(item)

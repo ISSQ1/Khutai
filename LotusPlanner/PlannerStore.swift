@@ -18,13 +18,57 @@ struct FocusItem: Identifiable {
     var id: UUID { task.id }
 }
 
+/// ما يعمل عليه المساعد في صفحة «تعلّمت اليوم».
+enum LearningActivity: Equatable {
+    case organizing(done: Int, total: Int)
+    case answering
+    case writing(LearningDraftKind)
+    case rewriting
+
+    var title: String {
+        switch self {
+        case .organizing(let done, let total): "أنظّم الملاحظات… \(done) من \(total)"
+        case .answering: "أبحث في الملاحظات…"
+        case .writing(.article): "أكتب المسودة…"
+        case .writing(.apply): "أجهّز خطوات التطبيق…"
+        case .writing: "أكتب الشرح…"
+        case .rewriting: "أعيد الصياغة…"
+        }
+    }
+}
+
+/// طلب نص جديد من ملاحظات قسم أو ملاحظة واحدة.
+struct LearningDraftRequest: Identifiable {
+    let id = UUID()
+    let kind: LearningDraftKind
+    let topicID: UUID?
+    let topicTitle: String
+    let entries: [LearningEntry]
+    var options: LearningPostOptions?
+}
+
 @MainActor
 final class PlannerStore: ObservableObject {
     @Published private(set) var tasks: [PlannerTask] = []
+    /// قوائم المهام بترتيب عرضها، ومنها المخفية.
+    @Published private(set) var lists: [TaskList] = TaskList.originals
     @Published private(set) var dailyPlan: DailyPlan?
     @Published private(set) var storedAchievements: [PlannerAchievement] = []
     /// «تعلّمت اليوم»: محفوظة في ملف خاص بها، ولا تُحذف إلا بطلب صريح.
     @Published private(set) var learnings: [LearningEntry] = []
+    /// أقسام الملاحظات وحالة المراجعة، في ملف جانبي منفصل عن نصوص الملاحظات.
+    @Published private(set) var learningLibrary = LearningLibrary()
+    /// نصوص كتبها النموذج من الملاحظات، منفصلة عنها دائمًا.
+    @Published private(set) var learningDrafts: [LearningDraft] = []
+    /// ما يعمل عليه المساعد الآن في صفحة «تعلّمت اليوم».
+    @Published private(set) var learningActivity: LearningActivity?
+    @Published var learningMessage: String?
+    /// تنظيم مقترح ينتظر الموافقة. لا يُحفظ منه شيء قبلها.
+    @Published var learningProposal: LearningProposal?
+    /// سبب تعذر تحديث «كتابي»، إن وُجد.
+    @Published private(set) var bookMessage: String?
+    /// وجهة تفتحها صفحة «تعلّمت اليوم» بعد الضغط على تنبيه.
+    @Published var learningTarget: LearningTarget?
     @Published private(set) var isPlanning = false
     @Published private(set) var connectionMessage: String?
     @Published private(set) var theme: PlannerTheme = .lotus
@@ -49,21 +93,30 @@ final class PlannerStore: ObservableObject {
     private var appointmentFocusMonth = Date()
     private var reminderSyncTask: Task<Void, Never>?
     private var isSyncingReminders = false
+    /// ملاحظات جديدة تنتظر تصنيفها في الخلفية.
+    private var pendingClassificationIDs: Set<UUID> = []
+    private var isClassifyingInBackground = false
+    private var bookTask: Task<Void, Never>?
+    private var bookWriteTask: Task<String?, Never>?
 
     init(calendarService: CalendarService) {
         self.calendarService = calendarService
         theme = PlannerStorage.loadTheme()
         settings = PlannerStorage.loadSettings()
         tasks = PlannerStorage.loadTasks()
+        lists = TaskListLogic.normalized(PlannerStorage.loadLists() ?? [])
         dailyPlan = PlannerStorage.loadDailyPlan()
         storedAchievements = PlannerStorage.loadAchievements()
         learnings = PlannerStorage.loadLearnings()
+        learningLibrary = PlannerStorage.loadLearningLibrary()
+        learningDrafts = PlannerStorage.loadLearningDrafts()
         migrateLegacyPlanIntoSubtasks()
         markExistingBreakdownsAsInterpreted()
         restoreMissingCompletionDates()
         restoreStoredAchievements()
         refreshAssistantAvailability()
         recompute()
+        scheduleBookUpdate()
     }
 
     private func refreshAssistantAvailability() {
@@ -95,6 +148,12 @@ final class PlannerStore: ObservableObject {
         }
         if newSettings.notificationsEnabled && !oldSettings.notificationsEnabled {
             NotificationService.shared.activate()
+        }
+        if newSettings.learningBookEnabled != oldSettings.learningBookEnabled
+            || newSettings.learningBookFolderPath != oldSettings.learningBookFolderPath
+            || newSettings.learningEnabled != oldSettings.learningEnabled {
+            bookMessage = nil
+            scheduleBookUpdate()
         }
         recompute()
     }
@@ -155,6 +214,7 @@ final class PlannerStore: ObservableObject {
         theme = theme.next
         PlannerStorage.saveTheme(theme)
         WidgetCenter.shared.reloadAllTimelines()
+        scheduleBookUpdate()
     }
 
     // MARK: - المهام الرئيسية
@@ -223,20 +283,28 @@ final class PlannerStore: ObservableObject {
         tasks.first { $0.id == id }
     }
 
-    func add(title: String, notes: String, deadline: Date, category: TaskCategory, priority: TaskPriority = .normal) {
+    func add(title: String, notes: String, deadline: Date, listID: String, priority: TaskPriority = .normal) {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
 
-        tasks.append(
+        appendTask(
             PlannerTask(
                 title: cleanTitle,
                 deadline: deadline,
-                category: category,
+                category: .personal,
                 notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
                 priority: priority
-            )
+            ),
+            toList: listID
         )
         persist()
+    }
+
+    /// يضيف مهمة جديدة في قائمتها.
+    private func appendTask(_ task: PlannerTask, toList listID: String) {
+        var task = task
+        TaskListLogic.place(&task, in: validListID(listID))
+        tasks.append(task)
     }
 
     func toggle(_ task: PlannerTask) {
@@ -245,12 +313,99 @@ final class PlannerStore: ObservableObject {
         persist()
     }
 
-    /// نقل المهمة بين «الدوام» و«خارج الدوام» في أي وقت.
-    func setCategory(_ category: TaskCategory, for taskID: UUID) {
+    /// نقل المهمة بين القوائم في أي وقت.
+    func moveTask(_ taskID: UUID, toList listID: String) {
         guard let index = tasks.firstIndex(where: { $0.id == taskID }),
-              tasks[index].category != category else { return }
-        tasks[index].category = category
+              lists.contains(where: { $0.id == listID }),
+              self.listID(for: tasks[index]) != listID else { return }
+        TaskListLogic.place(&tasks[index], in: listID)
         persist()
+    }
+
+    // MARK: - القوائم
+
+    /// القوائم المعروضة بترتيبها. قائمة مخفية تعود للظهور إن وصلتها مهمة.
+    var visibleLists: [TaskList] {
+        TaskListLogic.visibleLists(lists, tasks: tasks, at: .now)
+    }
+
+    func listID(for task: PlannerTask) -> String {
+        TaskListLogic.listID(of: task, in: lists)
+    }
+
+    /// المعرّف نفسه إن كانت قائمته ظاهرة، وإلا فأول قائمة ظاهرة.
+    func validListID(_ listID: String) -> String {
+        let visible = visibleLists
+        return visible.contains { $0.id == listID } ? listID : (visible.first?.id ?? TaskCategory.personal.rawValue)
+    }
+
+    func capacity(of list: TaskList) -> Int {
+        TaskCategory(rawValue: list.id).map(settings.capacity(for:)) ?? list.capacityMinutes
+    }
+
+    func setCapacity(_ minutes: Int, for listID: String) {
+        if let original = TaskCategory(rawValue: listID) {
+            var newSettings = settings
+            if original == .work {
+                newSettings.workCapacityMinutes = minutes
+            } else {
+                newSettings.personalCapacityMinutes = minutes
+            }
+            updateSettings(newSettings)
+        } else if let index = lists.firstIndex(where: { $0.id == listID }) {
+            lists[index].capacityMinutes = minutes
+            persistLists()
+        }
+    }
+
+    /// يعيد false إن كان الاسم مستخدمًا أو بلغ العدد حده.
+    func addList(_ title: String) -> Bool {
+        guard TaskListLogic.add(title, to: &lists) else { return false }
+        persistLists()
+        return true
+    }
+
+    func renameList(_ listID: String, to title: String) -> Bool {
+        guard TaskListLogic.rename(listID, to: title, in: &lists) else { return false }
+        persistLists()
+        return true
+    }
+
+    func moveList(_ listID: String, by offset: Int) {
+        TaskListLogic.move(listID, by: offset, visibleIDs: visibleLists.map(\.id), in: &lists)
+        persistLists()
+    }
+
+    /// تُخفى القائمة وهي فارغة من المهام الظاهرة، ومع بقاء قائمة أخرى.
+    func canHideList(_ listID: String) -> Bool {
+        visibleLists.count > 1 && !tasks.contains { $0.isVisible(at: .now) && self.listID(for: $0) == listID }
+    }
+
+    func setListHidden(_ isHidden: Bool, listID: String) {
+        guard !isHidden || canHideList(listID), let index = lists.firstIndex(where: { $0.id == listID }) else { return }
+        lists[index].isHidden = isHidden
+        persistLists()
+    }
+
+    func taskCount(inList listID: String) -> Int {
+        tasks.filter { self.listID(for: $0) == listID }.count
+    }
+
+    /// يحذف قائمة مضافة بعد نقل مهامها كلها. لا تُحذف أي مهمة.
+    func deleteList(_ listID: String, movingTasksTo targetID: String) {
+        var newLists = lists
+        var newTasks = tasks
+        guard TaskListLogic.delete(listID, movingTasksTo: targetID, lists: &newLists, tasks: &newTasks) else { return }
+        // المهام تُحفظ في قائمتها الجديدة قبل أن تختفي القديمة. إن تعذر الحفظ فلا يتغير شيء.
+        guard PlannerStorage.saveTasks(newTasks) else { return }
+        tasks = newTasks
+        lists = newLists
+        persistLists()
+    }
+
+    private func persistLists() {
+        PlannerStorage.saveLists(lists)
+        recompute()
     }
 
     private func setCompletion(at index: Int, done: Bool, completedAt: Date = .now) {
@@ -306,6 +461,7 @@ final class PlannerStore: ObservableObject {
             recurrence: task.recurrence
         )
         next.interpretedNotes = task.trimmedNotes
+        next.listID = task.listID
         tasks[index].nextOccurrenceID = next.id
         tasks.append(next)
     }
@@ -332,6 +488,7 @@ final class PlannerStore: ObservableObject {
         tasks[index].notes = updatedTask.notes
         tasks[index].deadline = updatedTask.deadline
         tasks[index].category = updatedTask.category
+        tasks[index].listID = updatedTask.listID
         tasks[index].priority = updatedTask.priority
         tasks[index].recurrence = updatedTask.recurrence
         // إن مُسحت التفاصيل تُمسح معها الطلبات المستخرجة منها.
@@ -502,7 +659,7 @@ final class PlannerStore: ObservableObject {
     }
 
     var todayCapacityMinutes: Int {
-        settings.workCapacityMinutes + settings.personalCapacityMinutes
+        visibleLists.reduce(0) { $0 + capacity(of: $1) }
     }
 
     var isTodayOverloaded: Bool {
@@ -615,8 +772,7 @@ final class PlannerStore: ObservableObject {
             SchedulerInput(
                 tasks: tasks,
                 busyMinutesByDay: busy,
-                workCapacity: settings.workCapacityMinutes,
-                personalCapacity: settings.personalCapacityMinutes,
+                capacityByList: Dictionary(visibleLists.map { ($0.id, capacity(of: $0)) }) { first, _ in first },
                 today: .now
             )
         )
@@ -789,8 +945,58 @@ final class PlannerStore: ObservableObject {
         hasScheduledNotifications = true
     }
 
-    /// تنبيه «تعلّمت اليوم» مساءً للأيام السبعة القادمة. يُتخطّى اليوم إن سُجّل فيه شيء.
+    /// كل تنبيهات «تعلّمت اليوم»، وتتوقف كلها عند إيقاف الميزة.
     private func learningNotifications() -> [PlannedNotification] {
+        guard settings.learningEnabled else { return [] }
+        return dailyLearningNotifications() + monthlyReviewNotifications() + recallNotifications()
+    }
+
+    /// تنبيه مراجعة الشهر الحالي في آخر يوم منه، مرة واحدة، وفي وقت تنبيه «تعلّمت اليوم».
+    private func monthlyReviewNotifications() -> [PlannedNotification] {
+        guard settings.learningMonthlyReviewEnabled else { return [] }
+        let now = Date()
+        let monthKey = LearningLogic.monthKey(for: now)
+        let count = LearningLogic.entries(inMonth: monthKey, from: learnings).count
+        guard count > 0, !learningLibrary.reviewedMonths.contains(monthKey),
+              let lastDay = LearningLogic.lastDayOfMonth(containing: now),
+              let fire = PlannerCalendar.current.date(byAdding: .minute, value: settings.learningReminderMinutes, to: lastDay)
+        else { return [] }
+        return [
+            PlannedNotification(
+                id: "learning-review-\(monthKey)",
+                title: "📖 مراجعة شهر \(PlannerCalendar.text(for: now, format: "MMMM"))",
+                body: "\(LearningBook.countText(count)) من هذا الشهر بانتظار المراجعة.",
+                fireDate: fire,
+                isMorningSummary: false,
+                opensLearning: true,
+                learningTarget: .review(monthKey: monthKey)
+            )
+        ]
+    }
+
+    /// تنبيه «مما تعلّمت» للأيام السبعة القادمة، في الأيام التي لها ملاحظة قديمة مطابقة فقط.
+    private func recallNotifications() -> [PlannedNotification] {
+        guard settings.learningRecallEnabled else { return [] }
+        let calendar = PlannerCalendar.current
+        let today = calendar.startOfDay(for: .now)
+        return (0..<7).compactMap { offset -> PlannedNotification? in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today),
+                  let entry = LearningLogic.recallEntry(on: day, entries: learnings),
+                  let fire = calendar.date(byAdding: .minute, value: settings.learningRecallMinutes, to: day) else { return nil }
+            return PlannedNotification(
+                id: "learning-recall-\(PlannerStorage.dateKey(for: day))",
+                title: "📖 مما تعلّمت",
+                body: LearningLogic.excerpt(entry.text),
+                fireDate: fire,
+                isMorningSummary: false,
+                opensLearning: true,
+                learningTarget: .entry(entry.id)
+            )
+        }
+    }
+
+    /// تنبيه «تعلّمت اليوم» مساءً للأيام السبعة القادمة. يُتخطّى اليوم إن سُجّل فيه شيء.
+    private func dailyLearningNotifications() -> [PlannedNotification] {
         guard settings.learningEnabled, settings.learningReminderEnabled else { return [] }
         let calendar = PlannerCalendar.current
         let today = calendar.startOfDay(for: .now)
@@ -1015,7 +1221,7 @@ final class PlannerStore: ObservableObject {
             task.reminderItemID = snapshot.id
             task.reminderExternalID = snapshot.externalID
             task.reminderLastSyncedDone = false
-            tasks.append(task)
+            appendTask(task, toList: TaskCategory.personal.rawValue)
             changed = true
         }
 
@@ -1067,22 +1273,32 @@ final class PlannerStore: ObservableObject {
     func addLearning(_ text: String, on date: Date = .now) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        learnings.append(LearningEntry(text: clean, dayKey: PlannerStorage.dateKey(for: date)))
+        let entry = LearningEntry(text: clean, dayKey: PlannerStorage.dateKey(for: date))
+        learnings.append(entry)
         persistLearnings()
+        classifyInBackground(entry.id)
     }
 
     func updateLearning(_ id: UUID, text: String) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, let index = learnings.firstIndex(where: { $0.id == id }) else { return }
+        let textChanged = learnings[index].text != clean
         learnings[index].text = clean
         learnings[index].updatedAt = .now
         persistLearnings()
+        if textChanged { classifyInBackground(id) }
     }
 
     /// الحذف لا يحدث إلا بطلب صريح من المستخدمة.
     func deleteLearning(_ id: UUID) {
         learnings.removeAll { $0.id == id }
         persistLearnings()
+        if learningLibrary.assignments[id.uuidString] != nil || learningLibrary.reviewedEntryIDs.contains(id.uuidString) {
+            updateLearningLibrary { library in
+                library.assignments[id.uuidString] = nil
+                library.reviewedEntryIDs.removeAll { $0 == id.uuidString }
+            }
+        }
     }
 
     /// ما سُجّل في شهر معيّن، الأحدث يومًا أولًا، وداخل اليوم بترتيب الكتابة.
@@ -1115,6 +1331,381 @@ final class PlannerStore: ObservableObject {
         PlannerStorage.saveLearnings(learnings)
         // تنبيه المساء يُتخطّى إن سُجّل شيء اليوم.
         recompute()
+        scheduleBookUpdate()
+    }
+
+    // MARK: - أقسام «تعلّمت اليوم»
+
+    /// يعدّل الأقسام وحالة المراجعة ثم يحفظها. لا يصل إلى نصوص الملاحظات.
+    @discardableResult
+    func updateLearningLibrary<Result>(_ change: (inout LearningLibrary) -> Result) -> Result {
+        var library = learningLibrary
+        let result = change(&library)
+        guard library != learningLibrary else { return result }
+        let reviewChanged = library.reviewedMonths != learningLibrary.reviewedMonths
+        learningLibrary = library
+        PlannerStorage.saveLearningLibrary(library)
+        // تنبيه مراجعة الشهر يُلغى بعد إنهائها.
+        if reviewChanged { recompute() }
+        scheduleBookUpdate()
+        return result
+    }
+
+    /// ملاحظات بلا قسم، أو عُدّل نصها بعد تصنيفها تلقائيًا.
+    var learningsNeedingTopic: [LearningEntry] {
+        let grouped = LearningLogic.entriesByTopic(learnings, in: learningLibrary)
+        let unclassified = Set((grouped[nil] ?? []).map(\.id))
+        return learnings.filter { entry in
+            if unclassified.contains(entry.id) { return true }
+            guard let assignment = learningLibrary.assignments[entry.id.uuidString] else { return true }
+            return !assignment.isManual && assignment.classifiedText != entry.text
+        }
+    }
+
+    var canUndoOrganization: Bool {
+        learningLibrary.assignments.values.contains { !$0.isManual }
+    }
+
+    private func outline(of library: LearningLibrary) -> [LearningOutlineItem] {
+        LearningLogic.mainTopics(in: library).map { main in
+            LearningOutlineItem(main: main.title, subs: LearningLogic.subtopics(of: main.id, in: library).map(\.title))
+        }
+    }
+
+    private var learningAssistant: PlannerAssistant {
+        PlannerAssistant(provider: settings.provider, model: settings.model(for: settings.provider))
+    }
+
+    /// يمنع بدء طلبين معًا، ويتحقق من توفر المزوّد. يعيد false مع رسالة إن تعذر البدء.
+    private func beginLearningActivity(_ activity: LearningActivity) -> Bool {
+        guard learningActivity == nil else { return false }
+        refreshAssistantAvailability()
+        guard isConnected else {
+            learningMessage = PlannerAssistantError.unavailable(settings.provider).errorDescription
+            return false
+        }
+        learningMessage = nil
+        learningActivity = activity
+        return true
+    }
+
+    /// «نظّم ملاحظاتي»: يطلب أقسام الملاحظات غير المصنّفة على دفعات، ويعرضها للموافقة قبل أي حفظ.
+    func organizeLearnings() async {
+        let targets = LearningLogic.sorted(learningsNeedingTopic)
+        guard !targets.isEmpty, beginLearningActivity(.organizing(done: 0, total: targets.count)) else { return }
+        defer { learningActivity = nil }
+        let assistant = learningAssistant
+        // نسخة عمل، لتعرف كل دفعة الأقسام التي اقترحتها الدفعات قبلها.
+        var workingLibrary = learningLibrary
+        var items: [ClassifiedLearning] = []
+        var sentTexts: [UUID: String] = [:]
+        var failure: String?
+        let batchSize = 60
+        for start in stride(from: 0, to: targets.count, by: batchSize) {
+            let batch = Array(targets[start..<min(start + batchSize, targets.count)])
+            do {
+                let result = try await assistant.classifyLearnings(entries: batch, outline: outline(of: workingLibrary))
+                let texts = Dictionary(batch.map { ($0.id, $0.text) }) { first, _ in first }
+                items += result
+                sentTexts.merge(texts) { _, new in new }
+                LearningLogic.apply(result, sentTexts: texts, entries: batch, to: &workingLibrary)
+                learningActivity = .organizing(done: start + batch.count, total: targets.count)
+            } catch {
+                failure = error.localizedDescription
+                break
+            }
+        }
+        guard !items.isEmpty else {
+            learningMessage = failure ?? "لم يصل تصنيف للملاحظات. يرجى المحاولة مرة أخرى."
+            return
+        }
+        if let failure {
+            learningMessage = "نُظم جزء من الملاحظات، والباقي يمكن تنظيمه لاحقًا. \(failure)"
+        }
+        learningProposal = LearningLogic.makeProposal(from: items, sentTexts: sentTexts, library: learningLibrary)
+    }
+
+    /// يحفظ التنظيم بعد الموافقة، ثم يقارن نصوص الملاحظات في ملفها قبله وبعده.
+    func approveLearningProposal(_ proposal: LearningProposal) {
+        let before = savedLearningTexts()
+        let count = updateLearningLibrary { library in
+            LearningLogic.apply(proposal, entries: learnings, to: &library)
+        }
+        let after = savedLearningTexts()
+        learningProposal = nil
+        learningMessage = before == after
+            ? "نُظمت \(LearningBook.countText(count))، ولم يتغير نص أي منها."
+            : "نُظمت \(LearningBook.countText(count))، لكن نصوص الملاحظات المحفوظة اختلفت أثناء التنظيم. النسخ الاحتياطية في مجلد KhutayPlanner-Backups."
+    }
+
+    private func savedLearningTexts() -> [UUID: String] {
+        Dictionary(PlannerStorage.loadLearnings().map { ($0.id, $0.text) }) { first, _ in first }
+    }
+
+    func undoLearningOrganization() {
+        updateLearningLibrary { LearningLogic.undoOrganization(in: &$0) }
+        learningMessage = "تم التراجع عن التنظيم. الملاحظات كما هي، والأقسام التي اخترتها يدويًا باقية."
+    }
+
+    /// يصنّف ملاحظة جديدة بهدوء. الحفظ تم قبله، والفشل يبقيها «غير مصنّف» بلا رسالة خطأ.
+    private func classifyInBackground(_ entryID: UUID) {
+        guard settings.learningEnabled, settings.learningAutoClassify,
+              learningLibrary.assignments[entryID.uuidString]?.isManual != true else { return }
+        // قبل التنظيم الأول لا تُنشأ أقسام من ملاحظة واحدة وغيرها ينتظر؛ يتولاها «نظّم ملاحظاتي».
+        if learningLibrary.topics.isEmpty, learnings.contains(where: { $0.id != entryID }) { return }
+        pendingClassificationIDs.insert(entryID)
+        guard !isClassifyingInBackground else { return }
+        isClassifyingInBackground = true
+        Task {
+            await drainPendingClassifications()
+            isClassifyingInBackground = false
+        }
+    }
+
+    private func drainPendingClassifications() async {
+        while !pendingClassificationIDs.isEmpty {
+            let batch = Array(learnings.filter { pendingClassificationIDs.contains($0.id) }.prefix(60))
+            guard !batch.isEmpty, PlannerAssistant.isAvailable(settings.provider) else {
+                pendingClassificationIDs = []
+                return
+            }
+            pendingClassificationIDs.subtract(batch.map(\.id))
+            guard let items = try? await learningAssistant.classifyLearnings(
+                entries: batch, outline: outline(of: learningLibrary)
+            ) else {
+                pendingClassificationIDs = []
+                return
+            }
+            let texts = Dictionary(batch.map { ($0.id, $0.text) }) { first, _ in first }
+            updateLearningLibrary { library in
+                LearningLogic.apply(items, sentTexts: texts, entries: learnings, to: &library)
+            }
+        }
+    }
+
+    // MARK: - مساعد «تعلّمت اليوم»
+
+    /// «اسأل ملاحظاتي». الجواب يُعرض ولا يُحفظ إلا بطلب.
+    func askLearnings(_ question: String) async -> LearningAnswer? {
+        let clean = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !learnings.isEmpty, beginLearningActivity(.answering) else { return nil }
+        defer { learningActivity = nil }
+        do {
+            let assistant = learningAssistant
+            var relevant = LearningLogic.sorted(learnings)
+            if relevant.count > LearningLogic.questionEntryLimit {
+                relevant = try await relevantLearnings(for: clean, assistant: assistant)
+            }
+            return try await assistant.answer(clean, from: relevant)
+        } catch {
+            learningMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// حين تكثر الملاحظات: يختار النموذج الأقسام المناسبة أولًا، ثم تُرسل ملاحظاتها وحدها.
+    private func relevantLearnings(for question: String, assistant: PlannerAssistant) async throws -> [LearningEntry] {
+        let topics = learningLibrary.topics
+        let loose = LearningLogic.unclassified(learnings, in: learningLibrary)
+        var titles = topics.map { LearningLogic.path(of: $0, in: learningLibrary) }
+        if !loose.isEmpty { titles.append("ملاحظات غير مصنّفة") }
+        let picked = try await assistant.pickTopics(for: question, titles: titles)
+        var ids: Set<UUID> = []
+        for index in picked {
+            let entries = index < topics.count
+                ? LearningLogic.entries(inTopic: topics[index].id, from: learnings, library: learningLibrary)
+                : loose
+            ids.formUnion(entries.map(\.id))
+        }
+        let chosen = learnings.filter { ids.contains($0.id) }
+        return Array(LearningLogic.sorted(chosen.isEmpty ? learnings : chosen).prefix(LearningLogic.questionEntryLimit))
+    }
+
+    /// يكتب شرحًا أو منشورًا أو خطوات من ملاحظات مختارة، ويحفظها كمسودة منفصلة.
+    func createLearningDraft(_ request: LearningDraftRequest) async -> LearningDraft? {
+        let entries = Array(LearningLogic.sorted(request.entries).prefix(LearningLogic.questionEntryLimit))
+        guard !entries.isEmpty, beginLearningActivity(.writing(request.kind)) else { return nil }
+        defer { learningActivity = nil }
+        do {
+            let assistant = learningAssistant
+            var language = LearningPostLanguage.arabic
+            let title: String
+            let body: String
+            switch request.kind {
+            case .article:
+                let options = request.options ?? learningPostOptions
+                language = options.language
+                let text = try await assistant.writeArticle(topic: request.topicTitle, entries: entries, options: options)
+                (title, body) = (text.title, text.body)
+            case .apply:
+                let steps = try await assistant.applySteps(topic: request.topicTitle, entries: entries)
+                (title, body) = (steps.title, LearningLogic.numberedSteps(steps.steps))
+            case .deepDive, .answer:
+                let text = try await assistant.deepDive(topic: request.topicTitle, entries: entries)
+                (title, body) = (text.title, text.body)
+            }
+            guard !body.isEmpty else { throw PlannerAssistantError.invalidResponse(settings.provider) }
+            let draft = LearningDraft(
+                kind: request.kind,
+                topicID: request.topicID,
+                title: title.isEmpty ? request.topicTitle : title,
+                body: body,
+                sourceEntryIDs: entries.map(\.id),
+                language: language.rawValue
+            )
+            addLearningDraft(draft)
+            return draft
+        } catch {
+            learningMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// «أعد الصياغة»: الصياغة الجديدة تُحفظ بجانب الحالية حتى يُختار بينهما.
+    func rewriteLearningDraft(_ draftID: UUID, options: LearningPostOptions) async {
+        guard let draft = learningDrafts.first(where: { $0.id == draftID }),
+              beginLearningActivity(.rewriting) else { return }
+        defer { learningActivity = nil }
+        let sources = Set(draft.sourceEntryIDs)
+        let topicTitle = draft.topicID
+            .flatMap { id in learningLibrary.topics.first { $0.id == id }?.title } ?? draft.title
+        do {
+            let text = try await learningAssistant.writeArticle(
+                topic: topicTitle,
+                entries: LearningLogic.sorted(learnings.filter { sources.contains($0.id) }),
+                options: options,
+                previous: draft.body
+            )
+            guard !text.body.isEmpty else { throw PlannerAssistantError.invalidResponse(settings.provider) }
+            updateLearningDraft(draftID) { draft in
+                draft.alternativeTitle = text.title
+                draft.alternativeBody = text.body
+            }
+        } catch {
+            learningMessage = error.localizedDescription
+        }
+    }
+
+    /// آخر اختيارات المنشور المحفوظة في الإعدادات.
+    var learningPostOptions: LearningPostOptions {
+        LearningPostOptions(
+            length: LearningPostLength(rawValue: settings.learningPostLength) ?? .medium,
+            style: LearningPostStyle(rawValue: settings.learningPostStyle) ?? .educational,
+            language: LearningPostLanguage(rawValue: settings.learningArticleLanguage) ?? .arabic,
+            voice: settings.learningWritingVoice
+        )
+    }
+
+    func rememberPostOptions(_ options: LearningPostOptions) {
+        var newSettings = settings
+        newSettings.learningPostLength = options.length.rawValue
+        newSettings.learningPostStyle = options.style.rawValue
+        newSettings.learningArticleLanguage = options.language.rawValue
+        updateSettings(newSettings)
+    }
+
+    // MARK: - مسودات «تعلّمت اليوم»
+
+    func addLearningDraft(_ draft: LearningDraft) {
+        learningDrafts.append(draft)
+        persistLearningDrafts()
+    }
+
+    func updateLearningDraft(_ draftID: UUID, change: (inout LearningDraft) -> Void) {
+        guard let index = learningDrafts.firstIndex(where: { $0.id == draftID }) else { return }
+        var draft = learningDrafts[index]
+        change(&draft)
+        guard draft != learningDrafts[index] else { return }
+        draft.updatedAt = .now
+        learningDrafts[index] = draft
+        persistLearningDrafts()
+    }
+
+    /// الحذف لا يحدث إلا بطلب صريح مع تأكيد.
+    func deleteLearningDraft(_ draftID: UUID) {
+        learningDrafts.removeAll { $0.id == draftID }
+        persistLearningDrafts()
+    }
+
+    private func persistLearningDrafts() {
+        PlannerStorage.saveLearningDrafts(learningDrafts)
+        scheduleBookUpdate()
+    }
+
+    /// يحفظ المسودة ملفًا نصيًا في مجلد الكتاب، ولا يستبدل ملفًا موجودًا.
+    func exportLearningDraft(_ draft: LearningDraft) -> URL? {
+        guard let folder = bookFolderURL else {
+            learningMessage = "يلزم اختيار مجلد الكتاب من الإعدادات أولًا."
+            return nil
+        }
+        do {
+            return try LearningBook.export(draft, to: folder)
+        } catch {
+            learningMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// يضيف خطة «كيف أطبّقه» مهمةً بعد التأكيد. الخطوات تدخل خطوات فرعية بلا تواريخ.
+    func addTask(fromSteps steps: [String], title: String, deadline: Date, listID: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return }
+        appendTask(
+            PlannerTask(
+                title: cleanTitle,
+                deadline: deadline,
+                category: .personal,
+                notes: "",
+                subtasks: steps.map { PlannerSubtask(title: $0) }
+            ),
+            toList: listID
+        )
+        persist()
+    }
+
+    // MARK: - «كتابي»
+
+    var bookFolderURL: URL? {
+        guard settings.learningBookEnabled, let path = settings.learningBookFolderPath, !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    /// ملف الكتاب إن كان مبنيًا.
+    var bookFileURL: URL? {
+        guard let url = bookFolderURL?.appendingPathComponent(LearningBook.htmlName),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    /// يحدّث الكتاب بعد ثانيتين من آخر تغيير، خارج الخيط الرئيسي وبلا نموذج.
+    func scheduleBookUpdate(after delay: Duration = .seconds(2)) {
+        bookTask?.cancel()
+        guard settings.learningEnabled, bookFolderURL != nil else { return }
+        bookTask = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await rebuildBook()
+        }
+    }
+
+    func rebuildBook() async {
+        guard let folder = bookFolderURL else { return }
+        let input = LearningBookInput(entries: learnings, library: learningLibrary, drafts: learningDrafts, theme: theme)
+        let dataFiles = PlannerStorage.learningFileURLs
+        // كتابة واحدة في كل مرة، حتى لا تسبق نسخةٌ أقدم نسخةً أحدث.
+        let previous = bookWriteTask
+        let write = Task.detached(priority: .utility) { () -> String? in
+            _ = await previous?.value
+            do {
+                try LearningBook.write(input, to: folder, dataFiles: dataFiles)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        bookWriteTask = write
+        let failure = await write.value
+        if bookMessage != failure { bookMessage = failure }
     }
 
     // MARK: - «اطلب»
@@ -1132,11 +1723,12 @@ final class PlannerStore: ObservableObject {
         connectionMessage = nil
         defer { isPlanning = false }
         let now = Date()
+        let requestLists = visibleLists
         do {
             let provider = settings.provider
             let request = try await PlannerAssistant(provider: provider, model: settings.model(for: provider))
-                .understandRequest(clean, date: now)
-            return makeDraft(from: request, text: clean, now: now)
+                .understandRequest(clean, date: now, lists: requestLists)
+            return makeDraft(from: request, text: clean, now: now, lists: requestLists)
         } catch {
             connectionMessage = error.localizedDescription
             return nil
@@ -1144,7 +1736,7 @@ final class PlannerStore: ObservableObject {
     }
 
     /// يحوّل ما فهمه النموذج إلى مسودة. التواريخ النسبية («بعد ٦ أشهر») تُحسب هنا بدقة لا في النموذج.
-    private func makeDraft(from request: AIRequest, text: String, now: Date) -> SmartRequestDraft {
+    private func makeDraft(from request: AIRequest, text: String, now: Date, lists: [TaskList]) -> SmartRequestDraft {
         let calendar = PlannerCalendar.current
         let today = calendar.startOfDay(for: now)
         var day: Date?
@@ -1197,7 +1789,10 @@ final class PlannerStore: ObservableObject {
             kind: kind,
             title: cleanedAssistantText(request.title),
             notes: cleanedAssistantText(request.notes),
-            category: request.category == "work" ? .work : .personal,
+            // رقم غير معروف: أول قائمة. والاختيار قابل للتعديل في بطاقة التأكيد.
+            listID: lists.indices.contains(request.list - 1)
+                ? lists[request.list - 1].id
+                : (lists.first?.id ?? TaskCategory.personal.rawValue),
             priority: TaskPriority(rawValue: request.priority ?? "") ?? .normal,
             date: date,
             dateWasGiven: day != nil,
@@ -1254,17 +1849,18 @@ final class PlannerStore: ObservableObject {
             }
         }
         let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        tasks.append(
+        appendTask(
             PlannerTask(
                 title: title,
                 deadline: draft.date,
-                category: draft.category,
+                category: .personal,
                 notes: notes,
                 reminders: reminders,
                 // ما فُهم من الطلب لا يُرسل للنموذج مرة أخرى.
                 interpretedNotes: notes,
                 priority: draft.priority
-            )
+            ),
+            toList: draft.listID
         )
         persist()
 

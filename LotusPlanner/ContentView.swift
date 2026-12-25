@@ -26,7 +26,7 @@ struct ContentView: View {
     @State private var title = ""
     @State private var notes = ""
     @State private var deadline = Date()
-    @State private var category = TaskCategory.work
+    @State private var listID = TaskCategory.work.rawValue
     @State private var priority = TaskPriority.normal
     @State private var selectedDate = Date()
     @State private var taskBeingEdited: PlannerTask?
@@ -44,7 +44,7 @@ struct ContentView: View {
     @State private var requestDraft: SmartRequestDraft?
     @State private var requestMessage: String?
     /// أقسام فُتحت فيها قائمة «لاحقًا» (المهام البعيدة المخفية).
-    @State private var expandedLaterCategories: Set<TaskCategory> = []
+    @State private var expandedLaterListIDs: Set<String> = []
 
     private var accent: Color { store.theme.accent }
     private var soft: Color { store.theme.soft }
@@ -87,7 +87,12 @@ struct ContentView: View {
         .onReceive(notifications.$isLearningRequested) { requested in
             guard requested else { return }
             notifications.isLearningRequested = false
-            if store.settings.learningEnabled { isLearningsPresented = true }
+            let target = notifications.learningTarget
+            notifications.learningTarget = nil
+            if store.settings.learningEnabled {
+                store.learningTarget = target
+                isLearningsPresented = true
+            }
         }
         .sheet(isPresented: $isLearningsPresented) {
             LearningsView()
@@ -425,14 +430,9 @@ struct ContentView: View {
                 DatePicker("الموعد النهائي", selection: $deadline, displayedComponents: .date)
                     .fixedSize()
 
-                Picker("القسم", selection: $category) {
-                    ForEach(TaskCategory.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 300)
+                TaskListPicker(selection: $listID)
+                    .labelsHidden()
+                    .frame(maxWidth: 300)
             }
 
             HStack(spacing: 10) {
@@ -460,7 +460,7 @@ struct ContentView: View {
                     title: title,
                     notes: notes,
                     deadline: deadline,
-                    category: category,
+                    listID: listID,
                     priority: priority
                 )
                 priority = .normal
@@ -949,18 +949,19 @@ struct ContentView: View {
 
     private func taskSections(at date: Date) -> some View {
         VStack(spacing: 16) {
-            taskSection(for: .work, at: date)
-            taskSection(for: .personal, at: date)
+            ForEach(store.visibleLists) { list in
+                taskSection(for: list, at: date)
+            }
         }
     }
 
-    private func taskSection(for category: TaskCategory, at date: Date) -> some View {
-        let tasks = store.visibleTasks(at: date).filter { $0.category == category }
-        let laterTasks = store.laterTasks(at: date).filter { $0.category == category }
+    private func taskSection(for list: TaskList, at date: Date) -> some View {
+        let tasks = store.visibleTasks(at: date).filter { store.listID(for: $0) == list.id }
+        let laterTasks = store.laterTasks(at: date).filter { store.listID(for: $0) == list.id }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(category.title)
+                Text(list.title)
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Text("\(tasks.count) مهام")
@@ -981,7 +982,7 @@ struct ContentView: View {
             }
 
             if !laterTasks.isEmpty {
-                laterSection(laterTasks, category: category, at: date)
+                laterSection(laterTasks, listID: list.id, at: date)
             }
         }
         .padding(18)
@@ -993,15 +994,15 @@ struct ContentView: View {
     }
 
     /// المهام البعيدة: مطوية افتراضيًا، وتظهر كل مهمة في القائمة تلقائيًا حين يقترب موعدها.
-    private func laterSection(_ laterTasks: [PlannerTask], category: TaskCategory, at date: Date) -> some View {
-        let isExpanded = expandedLaterCategories.contains(category)
+    private func laterSection(_ laterTasks: [PlannerTask], listID: String, at date: Date) -> some View {
+        let isExpanded = expandedLaterListIDs.contains(listID)
         return VStack(alignment: .leading, spacing: 10) {
             Divider()
             Button {
                 if isExpanded {
-                    expandedLaterCategories.remove(category)
+                    expandedLaterListIDs.remove(listID)
                 } else {
-                    expandedLaterCategories.insert(category)
+                    expandedLaterListIDs.insert(listID)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1125,14 +1126,8 @@ struct ContentView: View {
                 .foregroundStyle(accent)
                 .help(task.reminders.isEmpty ? "إضافة تنبيه للمهمة" : "تنبيهات المهمة (\(task.reminders.count))")
 
-                Button {
-                    store.setCategory(task.category == .work ? .personal : .work, for: task.id)
-                } label: {
-                    Image(systemName: task.category == .work ? "house" : "briefcase")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(accent)
-                .help(task.category == .work ? "نقل إلى «خارج الدوام»" : "نقل إلى «الدوام»")
+                TaskMoveButton(task: task)
+                    .foregroundStyle(accent)
 
                 Button { taskBeingEdited = task } label: {
                     Image(systemName: "pencil")
@@ -1394,7 +1389,7 @@ private struct TaskEditorSheet: View {
     @State private var title: String
     @State private var notes: String
     @State private var deadline: Date
-    @State private var category: TaskCategory
+    @State private var listID: String
     @State private var priority: TaskPriority
     @State private var recurrence: TaskRecurrence
 
@@ -1406,7 +1401,8 @@ private struct TaskEditorSheet: View {
         _title = State(initialValue: task.title)
         _notes = State(initialValue: task.notes ?? "")
         _deadline = State(initialValue: task.deadline)
-        _category = State(initialValue: task.category)
+        // قائمة حُذفت بعد فتح المحرر يستبدلها المنتقي بأول قائمة ظاهرة.
+        _listID = State(initialValue: task.listID ?? task.category.rawValue)
         _priority = State(initialValue: task.priority)
         _recurrence = State(initialValue: task.recurrence)
     }
@@ -1421,12 +1417,7 @@ private struct TaskEditorSheet: View {
                 .padding(8)
                 .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
             DatePicker("الموعد النهائي", selection: $deadline, displayedComponents: .date)
-            Picker("القسم", selection: $category) {
-                ForEach(TaskCategory.allCases) { category in
-                    Text(category.title).tag(category)
-                }
-            }
-            .pickerStyle(.segmented)
+            TaskListPicker(selection: $listID)
             HStack(spacing: 16) {
                 Picker("الأولوية", selection: $priority) {
                     ForEach(TaskPriority.allCases) { priority in
@@ -1462,7 +1453,7 @@ private struct TaskEditorSheet: View {
         updatedTask.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         updatedTask.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         updatedTask.deadline = deadline
-        updatedTask.category = category
+        TaskListLogic.place(&updatedTask, in: store.validListID(listID))
         updatedTask.priority = priority
         updatedTask.recurrence = recurrence
         // إن تغيّرت التفاصيل يقرؤها المساعد من جديد لهذه المهمة وحدها.
